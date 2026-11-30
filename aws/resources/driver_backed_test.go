@@ -6,11 +6,13 @@ import (
 	"os"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
 	"github.com/gruntwork-io/cloud-nuke/config"
+	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +47,7 @@ func TestADriverBackedTypeIsTheSameTypeToAUser(t *testing.T) {
 		{ID: "aws/" + typ + "/us-east-1/other", Type: typ, Scope: "us-east-1", Name: "other", Tags: map[string]string{"team": "b"}, Deletable: true},
 		{ID: "aws/" + typ + "/us-east-1/refused", Type: typ, Scope: "us-east-1", Name: "refused", Tags: map[string]string{"team": "a"}, Deletable: true},
 		{ID: "aws/" + typ + "/us-east-1/default.mysql8.0", Type: typ, Scope: "us-east-1", Name: "default.mysql8.0", Tags: map[string]string{"team": "a"}, NotDeletableReason: "it is a default group"},
-	}, NewRdsParameterGroup(), typ)
+	}, NewRdsParameterGroup(), typ, SkipUndeletable())
 	require.Equal(t, "rds-parameter-group", r.ResourceName())
 
 	// The config's section for the type still decides what is deleted. A resource the driver says
@@ -55,12 +57,77 @@ func TestADriverBackedTypeIsTheSameTypeToAUser(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"keep", "refused"}, ids)
 
+	// A delete refused for a dependency is a warning, as it is through cloud-nuke's own code, so it
+	// fails neither the batch nor the run.
 	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
 	require.Len(t, results, 2)
 	require.Equal(t, "keep", results[0].Identifier)
 	require.NoError(t, results[0].Error)
 	require.ErrorContains(t, results[1].Error, "dependencyViolation")
+	require.True(t, util.IsWarningError(results[1].Error))
+}
+
+func TestAResourceAWSRefusesToDeleteIsListedAndItsDeleteFails(t *testing.T) {
+	const typ = "AWS::CloudFormation::Stack"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/arn-app", Type: typ, Scope: "us-east-1", Name: "app", Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + typ + "/us-east-1/arn-prod", Type: typ, Scope: "us-east-1", Name: "prod", Tags: map[string]string{}, NotDeletableReason: "its termination protection is on"},
+	}, NewCloudFormationStacks(), typ, IdentifyByName())
+
+	// cloud-nuke's own code lists a stack with termination protection and fails its delete, so a
+	// driver-backed type does too.
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"app", "prod"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
 	require.Error(t, err)
+	require.NoError(t, results[0].Error)
+	require.ErrorContains(t, results[1].Error, "notDeletable")
+}
+
+func TestADriverBackedTypeFiltersOnTheDriversCreationTime(t *testing.T) {
+	const typ = "AWS::CloudFormation::Stack"
+	cutoff := time.Now().Add(-2 * time.Hour)
+	old, recent := cutoff.Add(-time.Hour), time.Now()
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/arn-old", Type: typ, Scope: "us-east-1", Name: "old", CreatedAt: &old, Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + typ + "/us-east-1/arn-new", Type: typ, Scope: "us-east-1", Name: "new", CreatedAt: &recent, Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + typ + "/us-east-1/arn-undated", Type: typ, Scope: "us-east-1", Name: "undated", Tags: map[string]string{}, Deletable: true},
+	}, NewCloudFormationStacks(), typ, IdentifyByName())
+
+	// --older-than 2h: a resource with no creation time never matches, as in cloud-nuke's own code.
+	cfg := config.Config{CloudFormationStack: config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"old"}, ids)
+}
+
+func TestADriverBackedTypeFailsWhenTheDriverCouldNotReadItsRegion(t *testing.T) {
+	const typ = "AWS::RDS::DBParameterGroup"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/app", Type: typ, Scope: "us-east-1", Name: "app", Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + typ + "/us-east-1/unreadable", Type: typ, Scope: "us-east-1", Tags: map[string]string{}},
+	}, NewRdsParameterGroup(), typ, SkipUndeletable())
+
+	// The region may hold resources the driver could not see, so the type fails rather than report
+	// only part of it.
+	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.ErrorContains(t, err, "could not read")
+}
+
+func TestADeleteTheDriverDidNotAnswerFails(t *testing.T) {
+	const typ = "AWS::RDS::DBParameterGroup"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/unanswered", Type: typ, Scope: "us-east-1", Name: "unanswered", Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + typ + "/us-east-1/odd", Type: typ, Scope: "us-east-1", Name: "odd", Tags: map[string]string{}, Deletable: true},
+	}, NewRdsParameterGroup(), typ, SkipUndeletable())
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	results, err := r.Nuke(context.Background(), ids)
+	require.Error(t, err)
+	require.ErrorContains(t, results[0].Error, "did not report")
+	require.ErrorContains(t, results[1].Error, "pending")
 }
 
 func TestADriverBackedTypeReportsAStackByItsName(t *testing.T) {

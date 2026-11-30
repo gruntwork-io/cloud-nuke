@@ -20,6 +20,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/smithy-go"
+
 	"github.com/gruntwork-io/cloud-nuke/logging"
 )
 
@@ -64,6 +66,28 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Kind + ": " + e.Message }
 
+// ErrorCode is the AWS error code cloud-nuke's error checks, such as util.IsWarningError, read from
+// e: the code AWS uses for the driver's kind where there is one, else the cloud's own code, so a
+// delete that fails for a dependency still warns, as it does in cloud-nuke's own code.
+func (e *Error) ErrorCode() string {
+	switch e.Kind {
+	case "dependencyViolation":
+		return "DependencyViolation"
+	case "throttled":
+		return "ThrottlingException"
+	case "accessDenied":
+		return "AccessDeniedException"
+	}
+	if e.CloudCode != "" {
+		return e.CloudCode
+	}
+	return e.Kind
+}
+
+// ErrorMessage and ErrorFault complete smithy.APIError, the interface cloud-nuke's error checks read.
+func (e *Error) ErrorMessage() string          { return e.Message }
+func (e *Error) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
+
 // Client is one running driver, configured for one target, such as one AWS account. It is safe for
 // concurrent use.
 type Client struct {
@@ -87,28 +111,45 @@ type response struct {
 var (
 	openMu sync.Mutex
 	open   = map[string]*Client{}
+	// failed holds why a driver could not start or be configured, so the run's other types and
+	// regions get the same error rather than each starting a driver of its own.
+	failed = map[string]error{}
 )
 
-// Open returns the driver at path configured for target, starting it on first use. A run shares one
-// process per cloud and target across every region and type.
+// Open returns the driver at path configured for target, starting it on first use, or again once
+// it has exited. A run shares one process per cloud and target across every region and type.
 func Open(ctx context.Context, path, target string) (*Client, error) {
 	openMu.Lock()
 	defer openMu.Unlock()
 	key := path + "\x00" + target
-	if d, ok := open[key]; ok {
+	if err, ok := failed[key]; ok {
+		return nil, err
+	}
+	if d, ok := open[key]; ok && d.running() {
 		return d, nil
 	}
 	d, err := start(path)
 	if err != nil {
+		failed[key] = err
 		return nil, err
 	}
 	// Read and delete are all cloud-nuke needs; the driver refuses anything else for the session.
 	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "delete"}, "caller": "cloud-nuke"}
 	if err := d.call(ctx, "configure", params, nil); err != nil {
-		return nil, fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
+		// Closing its input stops the driver.
+		_ = d.in.Close()
+		failed[key] = fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
+		return nil, failed[key]
 	}
 	open[key] = d
 	return d, nil
+}
+
+// running reports whether d's process is still answering.
+func (d *Client) running() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.err == nil
 }
 
 func start(path string) (*Client, error) {
@@ -136,6 +177,9 @@ func start(path string) (*Client, error) {
 		for s.Scan() {
 			logging.Debugf("[cloud driver] %s", s.Text())
 		}
+		// A line too long to scan ends the log, but the rest is still read, or the driver would
+		// block on its next write.
+		_, _ = io.Copy(io.Discard, stderr)
 	}()
 	go d.read(out)
 	// The driver exits when its standard input closes, which happens when cloud-nuke exits.

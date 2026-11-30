@@ -18,30 +18,36 @@ import (
 type DriverBackedOption func(*driverOptions)
 
 type driverOptions struct {
-	byName  bool
-	nameTag string
-	global  bool
+	byName     bool
+	nameTag    string
+	global     bool
+	skipLocked bool
 }
 
 // Global lists the type in the driver's global scope, as cloud-nuke lists a type that lives in no
 // region, such as a Route 53 CIDR collection, once for the account.
 func Global() DriverBackedOption { return func(o *driverOptions) { o.global = true } }
 
-// IdentifyByName reports and deletes each resource by its name, as cloud-nuke's own code does for a
-// type the driver identifies by ARN, such as a CloudFormation stack.
+// IdentifyByName has the report show each resource by its name, as cloud-nuke's own code does for a
+// type the driver identifies by ARN, such as a CloudFormation stack. The delete still goes to the
+// driver's ID.
 func IdentifyByName() DriverBackedOption { return func(o *driverOptions) { o.byName = true } }
 
-// NameFromTag has the config's names_regex match the tag key, as cloud-nuke's own code does for an
-// EC2 type, which it names by its Name tag.
+// NameFromTag has the config's names_regex match the value of the tag key, as cloud-nuke's own code
+// does for an egress-only internet gateway, which it names by its Name tag.
 func NameFromTag(key string) DriverBackedOption {
 	return func(o *driverOptions) { o.nameTag = key }
 }
 
+// SkipUndeletable leaves out a resource the driver says AWS refuses to delete, as cloud-nuke's own
+// code leaves out a default parameter group. Without it, such a resource is listed, and its delete
+// fails, as one through cloud-nuke's own code does.
+func SkipUndeletable() DriverBackedOption { return func(o *driverOptions) { o.skipLocked = true } }
+
 // DriverBacked returns r, or, when CLOUD_NUKE_DRIVER_AWS names a cloud driver, a resource of r's
-// name, batch size and config section that lists and deletes driverType through the driver. A user
-// sees the same command, config and report either way: the identifiers are the ones cloud-nuke's
-// own code reports, and the config's filters still decide what is deleted. A resource the driver
-// says AWS refuses to delete, such as a default parameter group, is left out.
+// name, batch size and config section that lists and deletes driverType through the driver. The
+// report shows the identifiers cloud-nuke's own code shows, and the config's filters still decide
+// what is deleted, on the name, creation time and tags the driver reports.
 func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) AwsResource {
 	path := clouddriver.Path("aws")
 	if path == "" {
@@ -87,7 +93,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			var keep []*string
 			for _, one := range found {
 				ident := awsIdentifier(one.ID)
-				if !one.Deletable {
+				if !one.Deletable && o.skipLocked {
 					logging.Debugf("Skipping %s: %s", ident, one.NotDeletableReason)
 					continue
 				}
@@ -106,8 +112,9 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 	})
 }
 
-// name is what the config's names_regex matches for one: the tag o names, else its name, else, for a
-// type with no name of its own, its identifier, as cloud-nuke's own code names such a type.
+// name is what the config's names_regex matches for one: the value of the tag o names, if o names
+// one; else its name; else, for a type with no name of its own, its identifier, as cloud-nuke's own
+// code names such a type.
 func (o driverOptions) name(one clouddriver.Resource) string {
 	switch {
 	case o.nameTag != "":

@@ -34,7 +34,7 @@ func (ids *IDs) get(ident string) string {
 
 // Nuker deletes what the run reports as each identifier through the driver, in one call that allows
 // cascades, as cloud-nuke means to remove everything it selected. A resource already gone, or one the
-// cloud keeps restorable for a while, counts as deleted, as cloud-nuke's own code counts it.
+// cloud keeps restorable for a while, counts as deleted.
 func (ids *IDs) Nuker() resource.NukerFunc[*Client] {
 	return resource.BulkResultDeleter(func(ctx context.Context, c *Client, idents []string) []resource.NukeResult {
 		driverIDs := make([]string, len(idents))
@@ -57,6 +57,8 @@ func (ids *IDs) Nuker() resource.NukerFunc[*Client] {
 				results[i].Error = fmt.Errorf("the driver did not report %s", ident)
 			case o.Error != nil:
 				results[i].Error = o.Error
+			case o.Status != "deleted" && o.Status != "alreadyGone" && o.Status != "scheduled":
+				results[i].Error = fmt.Errorf("the driver answered %s for %s", o.Status, ident)
 			}
 		}
 		return results

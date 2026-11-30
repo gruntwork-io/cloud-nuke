@@ -34,13 +34,25 @@ TEST_ACMPCA_EXPENSIVE_ENABLE=1 go test -v ./...
 
 ## Running Types Through a Cloud Driver
 
-A cloud driver is a separate program that lists and deletes one cloud's resources. Its protocol is JSON-RPC over standard input and output. When `CLOUD_NUKE_DRIVER_AWS` names an AWS driver binary, the AWS types registered with `resources.DriverBacked` in [`aws/resource_registry.go`](../aws/resource_registry.go) list and delete through it. Unset, every type runs cloud-nuke's own code. Either way, a type keeps its name, its config section and the identifiers its report shows. No driver is released yet, so this is for development only.
+A cloud driver is a separate program that lists and deletes one cloud's resources. Its protocol is JSON-RPC over standard input and output. When `CLOUD_NUKE_DRIVER_AWS` names an AWS driver binary, the AWS types registered with `resources.DriverBacked` in [`aws/resource_registry.go`](../aws/resource_registry.go) list and delete through it. Unset, every type runs cloud-nuke's own code. No driver is released yet, so this is for development only.
 
 ```bash
 CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
 ```
 
-A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does. Its options say where the two differ: `IdentifyByName` reports a type the driver identifies by ARN by its name, `NameFromTag` matches `names_regex` on a tag, and `Global` lists a type that lives in no region. A resource the driver says AWS refuses to delete, such as a default parameter group, is left out.
+A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently:
+
+- `IdentifyByName` reports a type the driver identifies by ARN by its name.
+- `NameFromTag` matches `names_regex` on a tag's value.
+- `Global` lists a type that lives in no region.
+- `SkipUndeletable` leaves out what the driver says AWS refuses to delete, as cloud-nuke's own code leaves out default parameter groups. Without it, such a resource is listed and its delete fails.
+
+A delete the driver refuses for a dependency, a throttle or a service control policy warns, as it does through cloud-nuke's own code. Some results still differ:
+
+- A type whose tags cloud-nuke's own code never reads, such as an SES configuration set, honors its tags, including `cloud-nuke-excluded`.
+- A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
+- A resource already gone counts as deleted rather than a warning.
+- A region the driver cannot read fails the type rather than skipping the resources it cannot read.
 
 ## Formatting
 

@@ -37,7 +37,7 @@ func GetAndInitRegisteredResources(session aws.Config, region string) []*resourc
 func getRegisteredGlobalResources() []resources.AwsResource {
 	return []resources.AwsResource{
 		resources.NewCloudfrontDistributions(),
-		resources.DriverBacked(resources.NewDBGlobalClusters(), "AWS::RDS::GlobalCluster", resources.Global()),
+		resources.NewDBGlobalClusters(),
 		// IAM deletion order: Users -> Groups -> Roles -> ServiceLinkedRoles -> InstanceProfiles -> Policies
 		resources.NewIAMUsers(),
 		resources.NewIAMGroups(),
@@ -112,7 +112,7 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		resources.NewEKSClusters(),
 		resources.NewElasticCacheServerless(),
 		resources.NewElasticaches(),
-		resources.DriverBacked(resources.NewElasticacheParameterGroups(), "AWS::ElastiCache::ParameterGroup"),
+		resources.DriverBacked(resources.NewElasticacheParameterGroups(), "AWS::ElastiCache::ParameterGroup", resources.SkipUndeletable()),
 		resources.NewElasticacheSubnetGroups(),
 		resources.NewLoadBalancers(),
 		resources.NewLoadBalancersV2(),
@@ -136,7 +136,7 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		resources.NewRdsProxy(),
 		resources.NewRdsSnapshot(),
 		resources.NewRdsClusterSnapshot(),
-		resources.DriverBacked(resources.NewRdsParameterGroup(), "AWS::RDS::DBParameterGroup"),
+		resources.DriverBacked(resources.NewRdsParameterGroup(), "AWS::RDS::DBParameterGroup", resources.SkipUndeletable()),
 		resources.NewRedshiftClusters(),
 		resources.DriverBacked(resources.NewRedshiftSnapshotCopyGrants(), "AWS::Redshift::SnapshotCopyGrant", resources.IdentifyByName()),
 		resources.NewResourceShares(),
