@@ -1,0 +1,262 @@
+// Package clouddriver is cloud-nuke's driver client. It runs a cloud driver: a separate process that
+// lists and deletes one cloud's resources and speaks its protocol as JSON-RPC over standard input
+// and output. cloud-nuke uses one behind some of its own resource types, so a user sees the same
+// commands, config and report whichever code deletes a type.
+//
+// The driver is switched on per cloud by an environment variable naming its binary, EnvVar(cloud).
+// Without it, cloud-nuke runs its own code for every type.
+package clouddriver
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gruntwork-io/cloud-nuke/logging"
+)
+
+// EnvVar is the environment variable that names cloud's driver binary, such as CLOUD_NUKE_DRIVER_AWS.
+func EnvVar(cloud string) string { return "CLOUD_NUKE_DRIVER_" + strings.ToUpper(cloud) }
+
+// Path is the driver binary for cloud, such as "aws", or "" when cloud-nuke should use its own code.
+func Path(cloud string) string { return os.Getenv(EnvVar(cloud)) }
+
+// Resource is one resource a list returned, with the common fields every driver reports.
+type Resource struct {
+	ID                 string            `json:"id"`
+	Type               string            `json:"type"`
+	Scope              string            `json:"scope"`
+	Name               string            `json:"name"`
+	CreatedAt          *time.Time        `json:"createdAt"`
+	Tags               map[string]string `json:"tags"`
+	Deletable          bool              `json:"deletable"`
+	NotDeletableReason string            `json:"notDeletableReason"`
+}
+
+// Scope is how a list went in one scope: ok, disabled, or unknown when it could not be read.
+type Scope struct {
+	Scope  string `json:"scope"`
+	Status string `json:"status"`
+	Error  *Error `json:"error"`
+}
+
+// DeleteResult is how one ID's delete ended: deleted, alreadyGone, scheduled or error.
+type DeleteResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Error  *Error `json:"error"`
+}
+
+// Error is a driver's error, sorted into one of the protocol's kinds.
+type Error struct {
+	Kind      string `json:"kind"`
+	Message   string `json:"message"`
+	CloudCode string `json:"cloudCode"`
+}
+
+func (e *Error) Error() string { return e.Kind + ": " + e.Message }
+
+// Client is one running driver, configured for one target, such as one AWS account. It is safe for
+// concurrent use.
+type Client struct {
+	in io.WriteCloser
+
+	mu      sync.Mutex
+	next    int
+	pending map[int]chan response
+	items   map[int][]Resource
+	err     error
+}
+
+type response struct {
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Message string `json:"message"`
+		Data    *Error `json:"data"`
+	} `json:"error"`
+}
+
+var (
+	openMu sync.Mutex
+	open   = map[string]*Client{}
+)
+
+// Open returns the driver at path configured for target, starting it on first use. A run shares one
+// process per cloud and target across every region and type.
+func Open(ctx context.Context, path, target string) (*Client, error) {
+	openMu.Lock()
+	defer openMu.Unlock()
+	key := path + "\x00" + target
+	if d, ok := open[key]; ok {
+		return d, nil
+	}
+	d, err := start(path)
+	if err != nil {
+		return nil, err
+	}
+	// Read and delete are all cloud-nuke needs; the driver refuses anything else for the session.
+	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "delete"}, "caller": "cloud-nuke"}
+	if err := d.call(ctx, "configure", params, nil); err != nil {
+		return nil, fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
+	}
+	open[key] = d
+	return d, nil
+}
+
+func start(path string) (*Client, error) {
+	// The driver lives for the run, not for the call that happens to start it.
+	cmd := exec.CommandContext(context.Background(), path)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting the cloud driver %s: %w", path, err)
+	}
+	d := &Client{in: in, pending: map[int]chan response{}, items: map[int][]Resource{}}
+	// The driver's own log is cloud-nuke's debug output, not the user's.
+	go func() {
+		s := bufio.NewScanner(stderr)
+		for s.Scan() {
+			logging.Debugf("[cloud driver] %s", s.Text())
+		}
+	}()
+	go d.read(out)
+	// The driver exits when its standard input closes, which happens when cloud-nuke exits.
+	go func() { _ = cmd.Wait() }()
+	return d, nil
+}
+
+// read hands each answer to the call waiting for it, and keeps each list.item for its list.
+func (d *Client) read(out io.Reader) {
+	s := bufio.NewScanner(out)
+	s.Buffer(make([]byte, 1<<20), 64<<20)
+	for s.Scan() {
+		var m struct {
+			ID     *int            `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+			response
+		}
+		if json.Unmarshal(s.Bytes(), &m) != nil {
+			continue
+		}
+		d.mu.Lock()
+		switch {
+		case m.ID != nil:
+			if ch, ok := d.pending[*m.ID]; ok {
+				delete(d.pending, *m.ID)
+				ch <- m.response
+			}
+		case m.Method == "list.item":
+			var item struct {
+				Request  int      `json:"request"`
+				Resource Resource `json:"resource"`
+			}
+			if json.Unmarshal(m.Params, &item) == nil {
+				d.items[item.Request] = append(d.items[item.Request], item.Resource)
+			}
+		}
+		d.mu.Unlock()
+	}
+	d.mu.Lock()
+	d.err = errors.New("the cloud driver exited")
+	for id, ch := range d.pending {
+		delete(d.pending, id)
+		close(ch)
+	}
+	d.mu.Unlock()
+}
+
+// call sends one request and waits for its answer, decoding the result into out.
+func (d *Client) call(ctx context.Context, method string, params, out any) error {
+	_, err := d.request(ctx, method, params, out)
+	return err
+}
+
+func (d *Client) request(ctx context.Context, method string, params, out any) (int, error) {
+	ch := make(chan response, 1)
+	d.mu.Lock()
+	if d.err != nil {
+		d.mu.Unlock()
+		return 0, d.err
+	}
+	d.next++
+	id := d.next
+	d.pending[id] = ch
+	line, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	if err == nil {
+		_, err = d.in.Write(append(line, '\n'))
+	}
+	d.mu.Unlock()
+	if err != nil {
+		return id, err
+	}
+	select {
+	case <-ctx.Done():
+		return id, ctx.Err()
+	case r, ok := <-ch:
+		if !ok {
+			return id, errors.New("the cloud driver exited before it answered")
+		}
+		if r.Error != nil {
+			if r.Error.Data != nil && r.Error.Data.Kind != "" {
+				return id, &Error{Kind: r.Error.Data.Kind, Message: r.Error.Message, CloudCode: r.Error.Data.CloudCode}
+			}
+			return id, errors.New(r.Error.Message)
+		}
+		if out != nil {
+			return id, json.Unmarshal(r.Result, out)
+		}
+		return id, nil
+	}
+}
+
+// List lists typ in scopes, region names on AWS, or "all". It returns every resource read, and the
+// scopes the driver could not read, which hold resources the run cannot see.
+func (d *Client) List(ctx context.Context, typ string, scopes any) ([]Resource, []Scope, error) {
+	var result struct {
+		Scopes []Scope `json:"scopes"`
+	}
+	id, err := d.request(ctx, "list", map[string]any{"type": typ, "scopes": scopes}, &result)
+	d.mu.Lock()
+	found := d.items[id]
+	delete(d.items, id)
+	d.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	var unread []Scope
+	for _, sc := range result.Scopes {
+		if sc.Status == "unknown" {
+			unread = append(unread, sc)
+		}
+	}
+	return found, unread, nil
+}
+
+// Delete deletes ids, taking along what each delete cascades to, as cloud-nuke means to remove
+// everything it selected.
+func (d *Client) Delete(ctx context.Context, ids []string) ([]DeleteResult, error) {
+	var result struct {
+		Results []DeleteResult `json:"results"`
+	}
+	err := d.call(ctx, "delete", map[string]any{"ids": ids, "allowCascade": true}, &result)
+	return result.Results, err
+}
