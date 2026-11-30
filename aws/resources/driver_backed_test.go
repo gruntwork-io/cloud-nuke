@@ -130,6 +130,30 @@ func TestADeleteTheDriverDidNotAnswerFails(t *testing.T) {
 	require.ErrorContains(t, results[1].Error, "pending")
 }
 
+func TestADeleteOfAResourceAlreadyGoneOrScheduledCountsAsDeleted(t *testing.T) {
+	const typ = "AWS::RDS::DBParameterGroup"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/gone", Type: typ, Scope: "us-east-1", Name: "gone", Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + typ + "/us-east-1/scheduled", Type: typ, Scope: "us-east-1", Name: "scheduled", Tags: map[string]string{}, Deletable: true},
+	}, NewRdsParameterGroup(), typ, SkipUndeletable())
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	for _, res := range results {
+		require.NoError(t, res.Error, res.Identifier)
+	}
+}
+
+func TestADriverBackedTypeKeepsItsBatchSize(t *testing.T) {
+	// A type whose own batch is smaller than the default, so a lost batch size shows.
+	own := NewS3ObjectLambdaAccessPoints()
+	require.Less(t, own.MaxBatchSize(), DefaultBatchSize)
+	r := driverBacked(t, nil, own, "AWS::S3ObjectLambda::AccessPoint")
+	require.Equal(t, own.MaxBatchSize(), r.MaxBatchSize())
+}
+
 func TestADriverBackedTypeReportsAStackByItsName(t *testing.T) {
 	const typ = "AWS::CloudFormation::Stack"
 	const arn = "arn:aws:cloudformation:us-east-1:123456789012:stack/"

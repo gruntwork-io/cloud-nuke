@@ -30,12 +30,14 @@ func ServeIfAsked() {
 
 // Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. A list
 // answers the resources of its type in the scopes it names. A delete fails every ID unless it allows
-// cascades, as the driver refuses a delete that takes children without, fails an ID it does not
-// hold, and fails a resource that is not deletable with notDeletable, as the driver does. The end of
-// a resource's ID picks other answers:
+// cascades, which cloud-nuke always does, and fails a resource that is not deletable with
+// notDeletable, as the driver does. It also fails an ID it does not hold, where the driver would
+// answer alreadyGone, so a test sees the client send only IDs it listed. The end of a resource's ID
+// picks other answers:
 //
 //   - "/unreadable" makes its scope one the list could not read, and is not listed;
 //   - "/refused" fails its delete with dependencyViolation;
+//   - "/gone" and "/scheduled" are answered alreadyGone and scheduled;
 //   - "/unanswered" is left out of the delete's results;
 //   - "/odd" is answered with a status the protocol does not define.
 func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
@@ -118,6 +120,10 @@ func serve(resources []clouddriver.Resource) {
 					results = append(results, fail(id, "notDeletable", id+" cannot be deleted"))
 				case strings.HasSuffix(id, "/refused"):
 					results = append(results, fail(id, "dependencyViolation", "something still uses "+id))
+				case strings.HasSuffix(id, "/gone"):
+					results = append(results, map[string]any{"id": id, "status": "alreadyGone"})
+				case strings.HasSuffix(id, "/scheduled"):
+					results = append(results, map[string]any{"id": id, "status": "scheduled"})
 				case strings.HasSuffix(id, "/unanswered"):
 				case strings.HasSuffix(id, "/odd"):
 					results = append(results, map[string]any{"id": id, "status": "pending"})

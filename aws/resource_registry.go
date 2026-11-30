@@ -141,7 +141,7 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewRedshiftSnapshotCopyGrants(), "AWS::Redshift::SnapshotCopyGrant", resources.IdentifyByName()),
 		resources.NewResourceShares(),
 		resources.NewS3AccessPoints(),
-		resources.DriverBacked(resources.NewS3ObjectLambdaAccessPoints(), "AWS::S3ObjectLambda::AccessPoint"),
+		resources.NewS3ObjectLambdaAccessPoints(),
 		resources.NewSageMakerNotebookInstances(),
 		resources.NewSageMakerStudio(),
 		resources.NewSageMakerEndpoint(),

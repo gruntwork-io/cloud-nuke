@@ -306,8 +306,13 @@ func (d *Client) List(ctx context.Context, typ string, scopes any) ([]Resource, 
 	}
 	var unread []Scope
 	for _, sc := range result.Scopes {
-		if sc.Status == "unknown" {
+		switch sc.Status {
+		case "unknown":
 			unread = append(unread, sc)
+		case "disabled":
+			// The driver lists nothing in a disabled scope, such as a region where the cloud does not
+			// offer the type to it.
+			logging.Debugf("[cloud driver] %s is disabled in %s", typ, sc.Scope)
 		}
 	}
 	return found, unread, nil
