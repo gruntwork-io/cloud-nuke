@@ -67,16 +67,15 @@ type Error struct {
 func (e *Error) Error() string { return e.Kind + ": " + e.Message }
 
 // ErrorCode is the AWS error code cloud-nuke's error checks, such as util.IsWarningError, read from
-// e: the code AWS uses for the driver's kind where there is one, else the cloud's own code, so a
-// delete that fails for a dependency still warns, as it does in cloud-nuke's own code.
+// e: the cloud's own code, except for a dependency or a throttle, which the driver may tell from a
+// message whose code says neither. Those read as AWS's codes for them, so a delete that fails for a
+// dependency still warns, and a throttle still pauses the run, as in cloud-nuke's own code.
 func (e *Error) ErrorCode() string {
 	switch e.Kind {
 	case "dependencyViolation":
 		return "DependencyViolation"
 	case "throttled":
 		return "ThrottlingException"
-	case "accessDenied":
-		return "AccessDeniedException"
 	}
 	if e.CloudCode != "" {
 		return e.CloudCode

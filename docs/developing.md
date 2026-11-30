@@ -47,13 +47,14 @@ A driver-backed type keeps its name, its config section and the identifiers its 
 - `Global` lists a type that lives in no region.
 - `SkipUndeletable` leaves out what the driver says AWS refuses to delete, as cloud-nuke's own code leaves out default parameter groups. Without it, such a resource is listed and its delete fails, as a termination-protected stack's does.
 
-A delete AWS refuses because something still uses the resource, for a throttle or for a service control policy warns, as it does for most of cloud-nuke's own types. Some results still differ:
+A delete AWS refuses because something still uses the resource warns, a throttled one pauses the run, and any other failure keeps AWS's error code, so a service control policy's deny warns or fails as it does through cloud-nuke's own code. Some results still differ:
 
 - A type whose tags cloud-nuke's own code never reads, such as an SES configuration set, honors its tags, including `cloud-nuke-excluded`.
 - A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
 - A resource already gone counts as deleted rather than a warning.
 - A region the driver cannot read fails the type rather than skipping the resources it cannot read.
 - A config recorder that only Control Tower or another AWS service may delete is left out, where cloud-nuke's own code lists it and its delete warns.
+- An ElastiCache parameter group still in use warns, as an RDS one does, where cloud-nuke's own code fails its delete.
 
 ## Formatting
 
