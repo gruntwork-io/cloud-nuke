@@ -32,6 +32,31 @@ go test -v -run TestLambdaFunction_GetAll
 TEST_ACMPCA_EXPENSIVE_ENABLE=1 go test -v ./...
 ```
 
+## Running Types Through a Cloud Driver
+
+A cloud driver is a separate program that lists and deletes one cloud's resources. Its protocol is JSON-RPC over standard input and output. When `CLOUD_NUKE_DRIVER_AWS` names an AWS driver binary, the AWS types registered with `resources.DriverBacked` in [`aws/resource_registry.go`](../aws/resource_registry.go) list and delete through it. Unset, every type runs cloud-nuke's own code. No driver is released yet, so this is for development only.
+
+```bash
+CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
+```
+
+A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently:
+
+- `IdentifyByName` reports a type the driver identifies by ARN by its name.
+- `NameFromTag` matches `names_regex` on a tag's value.
+- `Global` lists a type that lives in no region.
+- `SkipUndeletable` leaves out what the driver says AWS refuses to delete, as cloud-nuke's own code leaves out default parameter groups. Without it, such a resource is listed and its delete fails, as a termination-protected stack's does.
+
+A delete the driver says something still depends on warns, a throttled one pauses the run, and any other failure keeps AWS's error code, so a service control policy's deny warns or fails as it does through cloud-nuke's own code. Some results still differ:
+
+- A type whose tags cloud-nuke's own code never reads, such as an SES configuration set, honors its tags, including `cloud-nuke-excluded`.
+- A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
+- A resource already gone counts as deleted rather than a warning.
+- A region the driver cannot read fails the type rather than skipping the resources it cannot read.
+- A config recorder that only Control Tower or another AWS service may delete is left out, where cloud-nuke's own code lists it and its delete warns.
+- An ElastiCache parameter group still in use warns, as an RDS one does, where cloud-nuke's own code fails its delete.
+- A region where Cloud Control does not offer the type is read as empty, where cloud-nuke's own code may still find its resources there.
+
 ## Formatting
 
 Every source file should be formatted with `go fmt`.
