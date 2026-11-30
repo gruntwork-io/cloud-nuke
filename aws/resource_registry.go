@@ -84,7 +84,7 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		resources.NewCloudMapServices(),
 		resources.NewCloudMapNamespaces(),
 		resources.NewCodeDeployApplications(),
-		resources.DriverBacked(resources.NewConfigServiceRecorders(), "AWS::Config::ConfigurationRecorder"),
+		resources.DriverBacked(resources.NewConfigServiceRecorders(), "AWS::Config::ConfigurationRecorder", resources.SkipUndeletable()),
 		resources.NewConfigServiceRules(),
 		resources.NewDataPipeline(),
 		resources.NewDataSyncTask(),

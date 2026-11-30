@@ -40,8 +40,9 @@ func NameFromTag(key string) DriverBackedOption {
 }
 
 // SkipUndeletable leaves out a resource the driver says AWS refuses to delete, as cloud-nuke's own
-// code leaves out a default parameter group. Without it, such a resource is listed, and its delete
-// fails, as one through cloud-nuke's own code does.
+// code leaves out a default parameter group, or where its own delete only warns, as for a config
+// recorder only Control Tower may delete. Without it, such a resource is listed, and its delete
+// fails, as a termination-protected stack's does through cloud-nuke's own code.
 func SkipUndeletable() DriverBackedOption { return func(o *driverOptions) { o.skipLocked = true } }
 
 // DriverBacked returns r, or, when CLOUD_NUKE_DRIVER_AWS names a cloud driver, a resource of r's
