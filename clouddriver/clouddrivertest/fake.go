@@ -30,8 +30,9 @@ func ServeIfAsked() {
 
 // Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. A list
 // answers the resources of its type in the scopes it names. A delete fails every ID unless it allows
-// cascades, as the driver refuses a delete that takes children without, and fails a resource that is
-// not deletable with notDeletable, as the driver does. The end of a resource's ID picks other answers:
+// cascades, as the driver refuses a delete that takes children without, fails an ID it does not
+// hold, and fails a resource that is not deletable with notDeletable, as the driver does. The end of
+// a resource's ID picks other answers:
 //
 //   - "/unreadable" makes its scope one the list could not read, and is not listed;
 //   - "/refused" fails its delete with dependencyViolation;
@@ -99,9 +100,9 @@ func serve(resources []clouddriver.Resource) {
 				AllowCascade bool     `json:"allowCascade"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
-			locked := map[string]bool{}
+			locked, held := map[string]bool{}, map[string]bool{}
 			for _, r := range resources {
-				locked[r.ID] = !r.Deletable
+				locked[r.ID], held[r.ID] = !r.Deletable, true
 			}
 			fail := func(id, kind, message string) map[string]any {
 				return map[string]any{"id": id, "status": "error", "error": map[string]any{"kind": kind, "message": message}}
@@ -111,6 +112,8 @@ func serve(resources []clouddriver.Resource) {
 				switch {
 				case !p.AllowCascade:
 					results = append(results, fail(id, "cascadeNotAllowed", "deleting "+id+" takes its children"))
+				case !held[id]:
+					results = append(results, fail(id, "invalidParams", "the stand-in holds no resource "+id))
 				case locked[id]:
 					results = append(results, fail(id, "notDeletable", id+" cannot be deleted"))
 				case strings.HasSuffix(id, "/refused"):

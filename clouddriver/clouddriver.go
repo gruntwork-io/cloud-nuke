@@ -92,6 +92,9 @@ func (e *Error) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 // concurrent use.
 type Client struct {
 	in io.WriteCloser
+	// writing serializes requests on in. It is never held with mu, so a write that waits for the
+	// driver to read its input never stops read from taking the driver's answers.
+	writing sync.Mutex
 
 	mu      sync.Mutex
 	next    int
@@ -213,7 +216,11 @@ func (d *Client) read(out io.Reader) {
 				Request  int      `json:"request"`
 				Resource Resource `json:"resource"`
 			}
-			if json.Unmarshal(m.Params, &item) == nil {
+			if json.Unmarshal(m.Params, &item) != nil {
+				break
+			}
+			// An item for a request no longer waiting, as one its caller gave up on, is dropped.
+			if _, waiting := d.pending[item.Request]; waiting {
 				d.items[item.Request] = append(d.items[item.Request], item.Resource)
 			}
 		}
@@ -244,16 +251,20 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 	d.next++
 	id := d.next
 	d.pending[id] = ch
+	d.mu.Unlock()
 	line, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err == nil {
+		d.writing.Lock()
 		_, err = d.in.Write(append(line, '\n'))
+		d.writing.Unlock()
 	}
-	d.mu.Unlock()
 	if err != nil {
+		d.forget(id)
 		return id, err
 	}
 	select {
 	case <-ctx.Done():
+		d.forget(id)
 		return id, ctx.Err()
 	case r, ok := <-ch:
 		if !ok {
@@ -270,6 +281,14 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 		}
 		return id, nil
 	}
+}
+
+// forget drops a request its caller no longer waits for, with any list items it holds.
+func (d *Client) forget(id int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.pending, id)
+	delete(d.items, id)
 }
 
 // List lists typ in scopes, region names on AWS, or "all". It returns every resource read, and the
