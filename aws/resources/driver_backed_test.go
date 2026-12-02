@@ -353,12 +353,14 @@ func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
 	older := time.Now().Add(-time.Hour)
 	cfg := config.Config{SNS: config.ResourceType{IncludeRule: config.FilterRule{TimeBefore: &older}}}
 	// A run with --exclude-first-seen neither reads nor stamps the tag's age for an untagged resource.
+	// It reads no age from a tag already there either, so a time filter keeps every topic.
 	excluded := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, true)
-	_, err := r.GetAndSetIdentifiers(excluded, cfg)
+	ids, err := r.GetAndSetIdentifiers(excluded, cfg)
 	require.NoError(t, err)
+	require.Empty(t, ids, "no age with --exclude-first-seen")
 	require.Equal(t, []string{""}, clouddrivertest.Updated(t), "no stamp with --exclude-first-seen")
 	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
-	ids, err := r.GetAndSetIdentifiers(run, cfg)
+	ids, err = r.GetAndSetIdentifiers(run, cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{"old"}, ids, "only the topic first seen before the cutoff")
 	updates := clouddrivertest.Updated(t)
@@ -393,6 +395,7 @@ func TestDefaultOnlyKeepsOnlyDefaults(t *testing.T) {
 	fixtures := []clouddriver.Resource{
 		{ID: def, Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":true}`)},
 		{ID: other, Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":false}`)},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-unread", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{}`)},
 		{ID: "aws/" + nat + "/us-east-1/nat-1", Type: nat, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: def, Property: "VpcId"}}},
 		{ID: "aws/" + nat + "/us-east-1/nat-2", Type: nat, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "VpcId"}}},
 	}
@@ -485,6 +488,9 @@ func TestSkipWhenNamedByLeavesOutWhatADefaultVPCUses(t *testing.T) {
 		{ID: "aws/" + dhcp + "/us-east-1/dopt-mine", CloudID: "dopt-mine", Type: dhcp, Scope: "us-east-1", Deletable: true},
 		{ID: "aws/" + vpc + "/us-east-1/vpc-1", CloudID: "vpc-1", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":true,"DhcpOptionsId":"dopt-default"}`)},
 		{ID: "aws/" + vpc + "/us-east-1/vpc-2", CloudID: "vpc-2", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":false,"DhcpOptionsId":"dopt-mine"}`)},
+		// A VPC whose IsDefault the driver did not report may be a default one, so its set is kept.
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-unsure", CloudID: "dopt-unsure", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-3", CloudID: "vpc-3", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"DhcpOptionsId":"dopt-unsure"}`)},
 	}
 	r := driverBacked(t, listed, NewEC2DhcpOptions(), dhcp, SkipWhenNamedBy(vpc, "DhcpOptionsId", "IsDefault", "true"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
@@ -508,4 +514,36 @@ func TestFirstSeenAgeFromNextRunLeavesOutWhatItFirstSees(t *testing.T) {
 	updates := clouddrivertest.Updated(t)
 	require.Len(t, updates, 1)
 	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/new "), updates[0])
+}
+
+// AlsoDelete deletes the resources that reference what it deletes in calls of at most 100, since the
+// driver refuses a larger delete whole.
+func TestAlsoDeleteDeletesManyReferencesInCallsOfAHundred(t *testing.T) {
+	const service, instance = "AWS::ServiceDiscovery::Service", "AWS::ServiceDiscovery::Instance"
+	svc := "aws/" + service + "/us-east-1/srv-1"
+	listed := []clouddriver.Resource{{ID: svc, Type: service, Scope: "us-east-1", Name: "svc", Deletable: true}}
+	for i := range 150 {
+		listed = append(listed, clouddriver.Resource{ID: fmt.Sprintf("aws/%s/us-east-1/srv-1|i-%d", instance, i), Type: instance, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: svc, Property: "ServiceId"}}})
+	}
+	r := driverBacked(t, listed, NewCloudMapServices(), service, AlsoDelete(instance))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Len(t, clouddrivertest.Deleted(t), 151)
+}
+
+// NameFromPropertyWithout matches names_regex on a property less a prefix, as cloud-nuke's own code
+// matches an OIDC provider's URL without the https:// the driver reports.
+func TestNameFromPropertyWithoutMatchesTheURLWithNoScheme(t *testing.T) {
+	const typ = "AWS::IAM::OIDCProvider"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/global/arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com", Type: typ, Scope: "global", Deletable: true, FullData: json.RawMessage(`{"Url":"https://token.actions.githubusercontent.com"}`)},
+		{ID: "aws/" + typ + "/global/arn:aws:iam::1:oidc-provider/oidc.example.com", Type: typ, Scope: "global", Deletable: true, FullData: json.RawMessage(`{"Url":"https://oidc.example.com"}`)},
+	}, NewOIDCProviders(), typ, Global(), NameFromPropertyWithout("Url", "https://"))
+	cfg := config.Config{OIDCProvider: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: matching(`^token\.actions\.githubusercontent\.com$`)}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"arn:aws:iam::1:oidc-provider/oidc.example.com"}, ids)
 }

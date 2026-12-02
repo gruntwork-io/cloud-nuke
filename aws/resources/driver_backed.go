@@ -33,6 +33,7 @@ type driverOptions struct {
 	nameOrTag bool
 	noName    bool
 	nameProp  string
+	nameTrim  string
 	firstSeen bool
 	// laterSight leaves out a resource the run stamps first, as cloud-nuke's own ECS code does.
 	laterSight bool
@@ -206,6 +207,12 @@ func NameFromProperty(path string) DriverBackedOption {
 	return func(o *driverOptions) { o.nameProp = path }
 }
 
+// NameFromPropertyWithout names a resource as NameFromProperty does, less prefix, as cloud-nuke's own
+// code matches an OIDC provider's URL with no https:// where the driver reports one.
+func NameFromPropertyWithout(path, prefix string) DriverBackedOption {
+	return func(o *driverOptions) { o.nameProp, o.nameTrim = path, prefix }
+}
+
 // OnlyWhen lists a resource only when the property at path holds one of values, as cloud-nuke's own
 // code lists only a Grafana workspace whose Status is ACTIVE.
 func OnlyWhen(path string, values ...string) DriverBackedOption {
@@ -286,6 +293,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
 		BatchSize:      min(r.MaxBatchSize(), 100),
 		NoCreationTime: noTime,
+		FirstSeenTag:   o.firstSeen,
 		InitClient: WrapAwsInitClient(func(res *resource.Resource[*clouddriver.Client], cfg aws.Config) {
 			res.Scope.Region = cfg.Region
 			if o.global {
@@ -347,7 +355,12 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					continue
 				}
 				if o.defaultProp != "" {
-					isDefault := one.Property(o.defaultProp) == true
+					v := one.Property(o.defaultProp)
+					if v == nil {
+						logging.Warnf("Skipping %s: the cloud driver did not report whether it is a default (%s)", ident, o.defaultProp)
+						continue
+					}
+					isDefault := v == true
 					if defaultOnly && !isDefault || !defaultOnly && o.skipDefaults && isDefault {
 						continue
 					}
@@ -400,7 +413,7 @@ func (o driverOptions) name(one clouddriver.Resource) string {
 		return one.Tags[o.nameTag]
 	case o.nameProp != "":
 		v, _ := one.Property(o.nameProp).(string)
-		return v
+		return strings.TrimPrefix(v, o.nameTrim)
 	case one.Name != "":
 		return one.Name
 	default:
@@ -474,14 +487,17 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, typ, region s
 	if len(refs) == 0 {
 		return
 	}
-	results, err := d.Delete(ctx, refs, false)
-	if err != nil {
-		logging.Warnf("Could not delete the %s that reference the resources being deleted: %v", typ, err)
-		return
-	}
-	for _, res := range results {
-		if res.Error != nil {
-			logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
+	// The driver refuses a delete of more than 100 IDs whole.
+	for batch := range slices.Chunk(refs, 100) {
+		results, err := d.Delete(ctx, batch, false)
+		if err != nil {
+			logging.Warnf("Could not delete the %s that reference the resources being deleted: %v", typ, err)
+			continue
+		}
+		for _, res := range results {
+			if res.Error != nil {
+				logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
+			}
 		}
 	}
 }
@@ -508,8 +524,12 @@ func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, re
 
 // firstSeen is when the run first saw one, by its first-seen tag, which it stamps through the driver
 // when the resource has none: the resource then counts as seen now, as cloud-nuke's own code counts
-// it, and stamped says so. A resource the run may not stamp, or whose stamp fails, has no age.
+// it, and stamped says so. A run with --exclude-first-seen reads no age from the tag, as cloud-nuke's
+// own code reads none. A resource the run may not stamp, or whose stamp fails, has no age.
 func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) (at *time.Time, stamped bool) {
+	if exclude, err := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); err != nil || exclude {
+		return nil, false
+	}
 	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
 		t, err := util.ParseTimestamp(aws.String(v))
 		if err != nil {
@@ -517,9 +537,6 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 			return nil, false
 		}
 		return t, false
-	}
-	if exclude, err := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); err != nil || exclude {
-		return nil, false
 	}
 	now := time.Now().UTC()
 	stamp := util.FormatTimestamp(now)
@@ -616,7 +633,8 @@ func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region 
 			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it names: %w", n.driverType, region, err)
 		}
 		for _, r := range found {
-			if fmt.Sprint(r.Property(n.condPath)) == n.condValue {
+			// A resource whose condition the driver did not report may meet it, so what it names is kept.
+			if c := r.Property(n.condPath); c == nil || fmt.Sprint(c) == n.condValue {
 				if v, ok := r.Property(n.path).(string); ok {
 					out[v] = true
 				}

@@ -139,6 +139,11 @@ func serve(resources []clouddriver.Resource) {
 				LiftProtections bool `json:"liftProtections"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			// The driver refuses a delete of more than 100 IDs whole.
+			if len(p.IDs) > 100 {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": "a delete takes at most 100 ids"}})
+				continue
+			}
 			byID := map[string]clouddriver.Resource{}
 			for _, r := range resources {
 				byID[r.ID] = r
