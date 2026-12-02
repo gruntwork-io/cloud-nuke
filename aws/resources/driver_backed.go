@@ -29,6 +29,12 @@ type driverOptions struct {
 	nameProp   string
 	firstSeen  bool
 	timeProp   string
+	// defaultOnly reads a run's default_only for an EC2 type; defaultProp names the resource's own
+	// property that says it is a default, and byVPC that a default is one in a default VPC.
+	defaultOnly  func(config.Config) bool
+	defaultProp  string
+	skipDefaults bool
+	byVPC        bool
 	// usedBy are the driver types whose resources, by referencing one, keep it from being listed.
 	usedBy     []string
 	global     bool
@@ -42,7 +48,20 @@ type driverOptions struct {
 
 // fullData reports whether a list must ask for each resource's full data, which an option reads.
 func (o driverOptions) fullData() bool {
-	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != ""
+	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != ""
+}
+
+// DefaultsBy has a run whose config sets default_only for the type, as defaults-aws does, keep only
+// resources whose property at path is true, as cloud-nuke's own code keeps only a region's default
+// VPC; any other run leaves them out when skipNormally is set, as it leaves out default subnets.
+func DefaultsBy(flag func(config.Config) bool, path string, skipNormally bool) DriverBackedOption {
+	return func(o *driverOptions) { o.defaultOnly, o.defaultProp, o.skipDefaults = flag, path, skipNormally }
+}
+
+// DefaultsByVPC has a run whose config sets default_only for the type keep only resources that name
+// a default VPC, as cloud-nuke's own code keeps only NAT gateways in one.
+func DefaultsByVPC(flag func(config.Config) bool) DriverBackedOption {
+	return func(o *driverOptions) { o.defaultOnly, o.byVPC = flag, true }
 }
 
 // TimeFromProperty dates a resource by the time at path in its description when it has one, else by
@@ -178,6 +197,14 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		noTime = a.ReportsNoCreationTime()
 	}
 	var known clouddriver.IDs
+	defaultOnly := false
+	configGetter := r.GetAndSetResourceConfig
+	if o.defaultOnly != nil {
+		configGetter = func(c config.Config) config.ResourceType {
+			defaultOnly = o.defaultOnly(c)
+			return r.GetAndSetResourceConfig(c)
+		}
+	}
 	return NewAwsResource(&resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
@@ -198,7 +225,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				res.InitializationError = err
 			}
 		}),
-		ConfigGetter: r.GetAndSetResourceConfig,
+		ConfigGetter: configGetter,
 		Lister: func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
 			found, unread, err := d.List(ctx, driverType, []string{scope.Region}, o.fullData())
 			if err != nil {
@@ -210,6 +237,12 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			used, err := o.referenced(ctx, d, scope.Region)
 			if err != nil {
 				return nil, err
+			}
+			var defaultVPCs map[string]bool
+			if o.byVPC && defaultOnly {
+				if defaultVPCs, err = defaultVPCsIn(ctx, d, scope.Region); err != nil {
+					return nil, err
+				}
 			}
 			var keep []*string
 			for _, one := range found {
@@ -223,6 +256,15 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					continue
 				}
 				if slices.ContainsFunc(o.keep, func(keep func(clouddriver.Resource) bool) bool { return !keep(one) }) {
+					continue
+				}
+				if o.defaultProp != "" {
+					isDefault := one.Property(o.defaultProp) == true
+					if defaultOnly && !isDefault || !defaultOnly && o.skipDefaults && isDefault {
+						continue
+					}
+				}
+				if defaultVPCs != nil && !slices.ContainsFunc(one.References, func(ref clouddriver.Reference) bool { return defaultVPCs[ref.ID] }) {
 					continue
 				}
 				switch {
@@ -402,4 +444,60 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 		return nil
 	}
 	return &now
+}
+
+// defaultVPCsIn holds the driver ID of each default VPC in region.
+func defaultVPCsIn(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
+	found, unread, err := d.List(ctx, "AWS::EC2::VPC", []string{region}, true)
+	if err == nil && len(unread) > 0 {
+		err = unread[0].Error
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the cloud driver could not read the VPCs in %s to find the default one: %w", region, err)
+	}
+	out := map[string]bool{}
+	for _, v := range found {
+		if v.Property("IsDefault") == true {
+			out[v.ID] = true
+		}
+	}
+	return out, nil
+}
+
+// NativeWhen returns cloud-nuke's own resource r for a run whose config use says needs it, and a
+// driver-backed one of driverType for any other run, as a defaults-aws run on security groups revokes
+// a default group's rules where any other run deletes groups through the driver.
+func NativeWhen(r AwsResource, use func(config.Config) bool, driverType string, opts ...DriverBackedOption) AwsResource {
+	d := DriverBacked(r, driverType, opts...)
+	if d == r {
+		return r
+	}
+	return &nativeWhen{native: r, driver: d, use: use, chosen: d}
+}
+
+type nativeWhen struct {
+	native, driver, chosen AwsResource
+	use                    func(config.Config) bool
+}
+
+func (n *nativeWhen) Init(cfg aws.Config) {
+	n.native.Init(cfg)
+	n.driver.Init(cfg)
+}
+func (n *nativeWhen) ResourceName() string              { return n.native.ResourceName() }
+func (n *nativeWhen) ResourceIdentifiers() []string     { return n.chosen.ResourceIdentifiers() }
+func (n *nativeWhen) MaxBatchSize() int                 { return n.chosen.MaxBatchSize() }
+func (n *nativeWhen) IsNukable(id string) (bool, error) { return n.chosen.IsNukable(id) }
+func (n *nativeWhen) GetAndSetResourceConfig(c config.Config) config.ResourceType {
+	return n.native.GetAndSetResourceConfig(c)
+}
+func (n *nativeWhen) Nuke(ctx context.Context, ids []string) ([]resource.NukeResult, error) {
+	return n.chosen.Nuke(ctx, ids)
+}
+func (n *nativeWhen) GetAndSetIdentifiers(ctx context.Context, c config.Config) ([]string, error) {
+	n.chosen = n.driver
+	if n.use(c) {
+		n.chosen = n.native
+	}
+	return n.chosen.GetAndSetIdentifiers(ctx, c)
 }

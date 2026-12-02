@@ -383,3 +383,32 @@ func TestTimeFromPropertyDatesByThePropertyElseCreation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"idle"}, ids, "a secret accessed today is not old, though it was made two days ago")
 }
+
+// A run that sets default_only, as defaults-aws does, keeps only defaults: a VPC by its own
+// IsDefault, a NAT gateway by the default VPC it names. Any other run leaves default VPCs out and
+// keeps NAT gateways whatever their VPC.
+func TestDefaultOnlyKeepsOnlyDefaults(t *testing.T) {
+	const vpc, nat = "AWS::EC2::VPC", "AWS::EC2::NatGateway"
+	def, other := "aws/"+vpc+"/us-east-1/vpc-def", "aws/"+vpc+"/us-east-1/vpc-other"
+	fixtures := []clouddriver.Resource{
+		{ID: def, Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":true}`)},
+		{ID: other, Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":false}`)},
+		{ID: "aws/" + nat + "/us-east-1/nat-1", Type: nat, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: def, Property: "VpcId"}}},
+		{ID: "aws/" + nat + "/us-east-1/nat-2", Type: nat, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "VpcId"}}},
+	}
+	vpcs := driverBacked(t, fixtures, NewEC2VPC(), vpc, DefaultsBy(func(c config.Config) bool { return c.VPC.DefaultOnly }, "IsDefault", true))
+	ids, err := vpcs.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"vpc-other"}, ids)
+	ids, err = vpcs.GetAndSetIdentifiers(context.Background(), config.Config{VPC: config.EC2ResourceType{DefaultOnly: true}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"vpc-def"}, ids)
+
+	nats := driverBacked(t, fixtures, NewNatGateways(), nat, DefaultsByVPC(func(c config.Config) bool { return c.NATGateway.DefaultOnly }))
+	ids, err = nats.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"nat-1", "nat-2"}, ids)
+	ids, err = nats.GetAndSetIdentifiers(context.Background(), config.Config{NATGateway: config.EC2ResourceType{DefaultOnly: true}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"nat-1"}, ids)
+}
