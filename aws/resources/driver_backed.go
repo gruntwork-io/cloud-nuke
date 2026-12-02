@@ -34,7 +34,9 @@ type driverOptions struct {
 	noName    bool
 	nameProp  string
 	firstSeen bool
-	timeProp  string
+	// laterSight leaves out a resource the run stamps first, as cloud-nuke's own ECS code does.
+	laterSight bool
+	timeProp   string
 	// alsoList are more driver types whose resources the type lists, reports and deletes as its own.
 	alsoList []string
 	// defaultOnly reads a run's default_only for an EC2 type; defaultProp names the resource's own
@@ -190,6 +192,12 @@ func SkipWhenReferencedBy(driverType string) DriverBackedOption {
 // stamping the tag through the driver on the run that first sees it, as cloud-nuke's own code does
 // for a type AWS does not date. With --exclude-first-seen, such a resource has no age.
 func FirstSeenAge() DriverBackedOption { return func(o *driverOptions) { o.firstSeen = true } }
+
+// FirstSeenAgeFromNextRun ages a resource as FirstSeenAge does, but leaves out of the run one it
+// first sees there, whatever the filters, as cloud-nuke's own code leaves out a new ECS cluster.
+func FirstSeenAgeFromNextRun() DriverBackedOption {
+	return func(o *driverOptions) { o.firstSeen, o.laterSight = true, true }
+}
 
 // NameFromProperty has the config's names_regex match a property of the resource, a dotted path in
 // the cloud's own description of it, as cloud-nuke's own code matches an ACM certificate's
@@ -360,7 +368,12 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					}
 				}
 				if at == nil && o.firstSeen {
-					at = firstSeen(ctx, d, one)
+					var stamped bool
+					at, stamped = firstSeen(ctx, d, one)
+					if stamped && o.laterSight {
+						logging.Debugf("Skipping %s: first seen this run", ident)
+						continue
+					}
 				}
 				if !cfg.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: at, Tags: one.Tags}) {
 					continue
@@ -495,18 +508,18 @@ func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, re
 
 // firstSeen is when the run first saw one, by its first-seen tag, which it stamps through the driver
 // when the resource has none: the resource then counts as seen now, as cloud-nuke's own code counts
-// it. A resource the run may not stamp, or whose stamp fails, has no age.
-func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) *time.Time {
+// it, and stamped says so. A resource the run may not stamp, or whose stamp fails, has no age.
+func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) (at *time.Time, stamped bool) {
 	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
 		t, err := util.ParseTimestamp(aws.String(v))
 		if err != nil {
 			logging.Debugf("Reading the first-seen tag of %s: %v", one.CloudID, err)
-			return nil
+			return nil, false
 		}
-		return t
+		return t, false
 	}
 	if exclude, err := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); err != nil || exclude {
-		return nil
+		return nil, false
 	}
 	now := time.Now().UTC()
 	stamp := util.FormatTimestamp(now)
@@ -521,9 +534,9 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 	}
 	if err := d.Update(ctx, one.ID, map[string]any{"Tags": tags}); err != nil {
 		logging.Debugf("Stamping the first-seen tag on %s: %v", one.CloudID, err)
-		return nil
+		return nil, false
 	}
-	return &now
+	return &now, true
 }
 
 // defaultVPCsIn holds the driver ID of each default VPC in region.

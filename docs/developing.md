@@ -58,6 +58,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A region where Cloud Control does not offer the type is read as empty, where cloud-nuke's own code may still find its resources there.
 - An EventBridge archive is listed and deleted. cloud-nuke's own code skips every archive, since AWS refuses to read an archive's tags.
 - A delete carries the uid and creation time its list read, so a resource replaced by another of the same name since the list is left alone and its delete fails.
+- A Route 53 hosted zone is reported by its zone ID, such as `Z0123456789`, where cloud-nuke's own code reports `/hostedzone/Z0123456789|example.com.`.
 
 ## Formatting
 

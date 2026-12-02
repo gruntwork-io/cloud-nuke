@@ -491,3 +491,21 @@ func TestSkipWhenNamedByLeavesOutWhatADefaultVPCUses(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"dopt-mine"}, ids)
 }
+
+// FirstSeenAgeFromNextRun stamps a resource it sees first and leaves it out of that run, even with no
+// filters, as cloud-nuke's own code does for a new ECS cluster; a stamped one is kept by its age.
+func TestFirstSeenAgeFromNextRunLeavesOutWhatItFirstSees(t *testing.T) {
+	const typ = "AWS::ECS::Cluster"
+	seen := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/old", Type: typ, Scope: "us-east-1", Name: "old", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
+		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, FullData: json.RawMessage(`{}`)},
+	}, NewECSClusters(), typ, FirstSeenAgeFromNextRun())
+	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+	ids, err := r.GetAndSetIdentifiers(run, config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"old"}, ids)
+	updates := clouddrivertest.Updated(t)
+	require.Len(t, updates, 1)
+	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/new "), updates[0])
+}
