@@ -466,9 +466,10 @@ func (o driverOptions) nuker(known *clouddriver.IDs) resource.NukerFunc[*clouddr
 }
 
 // deleteReferencing deletes, type by type in the order types gives, every resource of those types in
-// region that references one of targets, or references one of another type that does, as a network
-// interface in a subnet of a VPC being deleted; a resource that only references one of its own type,
-// as a security group in another VPC whose rule names a group being deleted, is left. It logs what it
+// region that references one of targets, and every one that references, or is named by, one of
+// another type that does: a network interface in a subnet of a VPC being deleted, or the internet
+// gateway a deleted VPC's gateway attachment names. A resource that only references one of its own
+// type, as a security group in another VPC whose rule names a group being deleted, is left. It logs what it
 // cannot list or delete rather than fail, so the delete that needs them fails with AWS's own reason.
 func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []string, region string, targets map[string]bool) {
 	found := map[string][]clouddriver.Resource{}
@@ -486,20 +487,26 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 	refers := func(r clouddriver.Resource, to map[string]bool) bool {
 		return slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool { return to[ref.ID] })
 	}
-	// direct holds what references a target, by type.
+	// direct holds what references a target, by type; namedBy holds the types of those that name each
+	// other resource.
 	direct := map[string]map[string]bool{}
+	namedBy := map[string][]string{}
 	for typ, listed := range found {
 		direct[typ] = map[string]bool{}
 		for _, r := range listed {
 			if refers(r, targets) {
 				direct[typ][r.ID] = true
+				for _, ref := range r.References {
+					namedBy[ref.ID] = append(namedBy[ref.ID], typ)
+				}
 			}
 		}
 	}
 	for _, typ := range types {
 		var refs []clouddriver.Resource
 		for _, r := range found[typ] {
-			through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, direct[other]) })
+			through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, direct[other]) }) ||
+				slices.ContainsFunc(namedBy[r.ID], func(other string) bool { return other != typ })
 			if !direct[typ][r.ID] && !through {
 				continue
 			}

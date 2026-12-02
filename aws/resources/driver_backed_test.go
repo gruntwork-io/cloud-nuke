@@ -574,3 +574,26 @@ func TestAlsoDeleteReachesThroughAnotherTypeButNotItsOwn(t *testing.T) {
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{"aws/" + eni + "/us-east-1/eni-1", inSG, sn, v}, clouddrivertest.Deleted(t))
 }
+
+// AlsoDelete takes the internet gateway a VPC's gateway attachment names, since a gateway names no
+// VPC itself; a gateway attached to another VPC is left.
+func TestAlsoDeleteTakesWhatADependentNames(t *testing.T) {
+	const vpc, attach, igw = "AWS::EC2::VPC", "AWS::EC2::VPCGatewayAttachment", "AWS::EC2::InternetGateway"
+	v, other := "aws/"+vpc+"/us-east-1/vpc-1", "aws/"+vpc+"/us-east-1/vpc-2"
+	gw, otherGW := "aws/"+igw+"/us-east-1/igw-1", "aws/"+igw+"/us-east-1/igw-2"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: v, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "doomed"}, Deletable: true},
+		{ID: other, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "kept"}, Deletable: true},
+		{ID: gw, Type: igw, Scope: "us-east-1", Deletable: true},
+		{ID: otherGW, Type: igw, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + attach + "/us-east-1/IGW|vpc-1", Type: attach, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: gw, Property: "InternetGatewayId"}, {ID: v, Property: "VpcId"}}},
+		{ID: "aws/" + attach + "/us-east-1/IGW|vpc-2", Type: attach, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: otherGW, Property: "InternetGatewayId"}, {ID: other, Property: "VpcId"}}},
+	}, NewEC2VPC(), vpc, NameFromTag("Name"), AlsoDelete(attach), AlsoDelete(igw))
+	cfg := config.Config{VPC: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{"aws/" + attach + "/us-east-1/IGW|vpc-1", gw, v}, clouddrivertest.Deleted(t))
+}
