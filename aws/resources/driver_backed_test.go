@@ -27,10 +27,10 @@ var stands int
 
 func driverBacked(t *testing.T, resources []clouddriver.Resource, r AwsResource, driverType string, opts ...DriverBackedOption) AwsResource {
 	t.Helper()
-	// The driver's AWS IDs end in the cloud's own identifier, which it reports as cloudId.
+	// The driver's AWS IDs end in the cloud's own identifier, which it reports as nativeId.
 	for i := range resources {
-		if resources[i].CloudID == "" {
-			resources[i].CloudID = strings.SplitN(resources[i].ID, "/", 4)[3]
+		if resources[i].NativeID == "" {
+			resources[i].NativeID = strings.SplitN(resources[i].ID, "/", 4)[3]
 		}
 	}
 	clouddrivertest.Use(t, "aws", resources)
@@ -234,7 +234,7 @@ func TestWithoutADriverATypeRunsCloudNukesOwnCode(t *testing.T) {
 func TestADeleteExpectsTheResourceItsListRead(t *testing.T) {
 	const typ = "AWS::IAM::Role"
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	listed := clouddriver.Resource{ID: "aws/" + typ + "/global/app", CloudID: "app", Type: typ, Scope: "global", Name: "app", UID: "AROA1", CreatedAt: &at, Deletable: true}
+	listed := clouddriver.Resource{ID: "aws/" + typ + "/global/app", NativeID: "app", Type: typ, Scope: "global", Name: "app", UID: "AROA1", CreatedAt: &at, Deletable: true}
 	clouddrivertest.Use(t, "aws", []clouddriver.Resource{listed})
 	stands++
 	d, err := clouddriver.Open(context.Background(), clouddriver.Path("aws"), fmt.Sprintf("%012d", stands))
@@ -260,16 +260,16 @@ func TestADeleteExpectsTheResourceItsListRead(t *testing.T) {
 
 // The options that read a resource's own description filter on it as cloud-nuke's own code does:
 // a name from a property, a state the resource must hold, and one it must not.
-func TestOptionsThatReadAResourcesFullData(t *testing.T) {
+func TestOptionsThatReadAResourcesProperties(t *testing.T) {
 	const typ = "AWS::Grafana::Workspace"
 	full := func(status, owner, domain string) json.RawMessage {
 		return json.RawMessage(`{"Status":"` + status + `","Owner":{"Type":"` + owner + `"},"Domain":"` + domain + `"}`)
 	}
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/us-east-1/w1", Type: typ, Scope: "us-east-1", Name: "one", Deletable: true, FullData: full("ACTIVE", "SELF", "keep.example.com")},
-		{ID: "aws/" + typ + "/us-east-1/w2", Type: typ, Scope: "us-east-1", Name: "two", Deletable: true, FullData: full("CREATING", "SELF", "keep.example.com")},
-		{ID: "aws/" + typ + "/us-east-1/w3", Type: typ, Scope: "us-east-1", Name: "three", Deletable: true, FullData: full("ACTIVE", "AWS", "keep.example.com")},
-		{ID: "aws/" + typ + "/us-east-1/w4", Type: typ, Scope: "us-east-1", Name: "four", Deletable: true, FullData: full("ACTIVE", "SELF", "other.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w1", Type: typ, Scope: "us-east-1", Name: "one", Deletable: true, Properties: full("ACTIVE", "SELF", "keep.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w2", Type: typ, Scope: "us-east-1", Name: "two", Deletable: true, Properties: full("CREATING", "SELF", "keep.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w3", Type: typ, Scope: "us-east-1", Name: "three", Deletable: true, Properties: full("ACTIVE", "AWS", "keep.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w4", Type: typ, Scope: "us-east-1", Name: "four", Deletable: true, Properties: full("ACTIVE", "SELF", "other.example.com")},
 	}, NewGrafana(), typ, OnlyWhen("Status", "ACTIVE"), SkipWhen("Owner.Type", "AWS"), NameFromProperty("Domain"))
 	cfg := config.Config{Grafana: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching(`^keep\.`)}}}
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
@@ -321,8 +321,8 @@ func TestAlsoDeleteDeletesWhatReferencesTheResourcesFirst(t *testing.T) {
 func TestOptionsForIdentifiersNamesAndUse(t *testing.T) {
 	const pair, policy, firewall = "AWS::EC2::KeyPair", "AWS::NetworkFirewall::FirewallPolicy", "AWS::NetworkFirewall::Firewall"
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + pair + "/us-east-1/k1", Type: pair, Scope: "us-east-1", Name: "k1", Deletable: true, FullData: json.RawMessage(`{"KeyName":"k1","KeyPairId":"key-1"}`)},
-		{ID: "aws/" + pair + "/us-east-1/reserved", Type: pair, Scope: "us-east-1", Name: "reserved", Deletable: true, FullData: json.RawMessage(`{"KeyName":"reserved","KeyPairId":"key-2"}`)},
+		{ID: "aws/" + pair + "/us-east-1/k1", Type: pair, Scope: "us-east-1", Name: "k1", Deletable: true, Properties: json.RawMessage(`{"KeyName":"k1","KeyPairId":"key-1"}`)},
+		{ID: "aws/" + pair + "/us-east-1/reserved", Type: pair, Scope: "us-east-1", Name: "reserved", Deletable: true, Properties: json.RawMessage(`{"KeyName":"reserved","KeyPairId":"key-2"}`)},
 	}, NewEC2KeyPairs(), pair, IdentifyByProperty("KeyPairId"), SkipWhenMatches("KeyName", "^reserved$"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
@@ -348,7 +348,7 @@ func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
 	seen := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	r := driverBacked(t, []clouddriver.Resource{
 		{ID: "aws/" + typ + "/us-east-1/old", Type: typ, Scope: "us-east-1", Name: "old", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
-		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, Tags: map[string]string{"team": "a"}, FullData: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
+		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, Tags: map[string]string{"team": "a"}, Properties: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
 	}, NewSNSTopic(), typ, FirstSeenAge())
 	older := time.Now().Add(-time.Hour)
 	cfg := config.Config{SNS: config.ResourceType{IncludeRule: config.FilterRule{TimeBefore: &older}}}
@@ -376,8 +376,8 @@ func TestTimeFromPropertyDatesByThePropertyElseCreation(t *testing.T) {
 	const typ = "AWS::SecretsManager::Secret"
 	created := time.Now().Add(-48 * time.Hour)
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/us-east-1/used", Type: typ, Scope: "us-east-1", Name: "used", CreatedAt: &created, Deletable: true, FullData: json.RawMessage(`{"LastAccessedDate":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)},
-		{ID: "aws/" + typ + "/us-east-1/idle", Type: typ, Scope: "us-east-1", Name: "idle", CreatedAt: &created, Deletable: true, FullData: json.RawMessage(`{}`)},
+		{ID: "aws/" + typ + "/us-east-1/used", Type: typ, Scope: "us-east-1", Name: "used", CreatedAt: &created, Deletable: true, Properties: json.RawMessage(`{"LastAccessedDate":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)},
+		{ID: "aws/" + typ + "/us-east-1/idle", Type: typ, Scope: "us-east-1", Name: "idle", CreatedAt: &created, Deletable: true, Properties: json.RawMessage(`{}`)},
 	}, NewSecretsManagerSecrets(), typ, TimeFromProperty("LastAccessedDate"))
 	cutoff := time.Now().Add(-24 * time.Hour)
 	cfg := config.Config{SecretsManager: config.ResourceType{IncludeRule: config.FilterRule{TimeBefore: &cutoff}}}
@@ -393,9 +393,9 @@ func TestDefaultOnlyKeepsOnlyDefaults(t *testing.T) {
 	const vpc, nat = "AWS::EC2::VPC", "AWS::EC2::NatGateway"
 	def, other := "aws/"+vpc+"/us-east-1/vpc-def", "aws/"+vpc+"/us-east-1/vpc-other"
 	fixtures := []clouddriver.Resource{
-		{ID: def, Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":true}`)},
-		{ID: other, Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":false}`)},
-		{ID: "aws/" + vpc + "/us-east-1/vpc-unread", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{}`)},
+		{ID: def, Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"IsDefault":true}`)},
+		{ID: other, Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"IsDefault":false}`)},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-unread", Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{}`)},
 		{ID: "aws/" + nat + "/us-east-1/nat-1", Type: nat, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: def, Property: "VpcId"}}},
 		{ID: "aws/" + nat + "/us-east-1/nat-2", Type: nat, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "VpcId"}}},
 	}
@@ -438,8 +438,8 @@ func TestAlsoListListsSeveralDriverTypesAsOne(t *testing.T) {
 func TestSkipWhenSetLeavesOutWhatIsInUse(t *testing.T) {
 	const typ = "AWS::CertificateManager::Certificate"
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/us-east-1/used", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"DomainName":"a.example.com","InUseBy":["arn:aws:elasticloadbalancing:us-east-1:1:loadbalancer/app/x/1"]}`)},
-		{ID: "aws/" + typ + "/us-east-1/free", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"DomainName":"b.example.com","InUseBy":[]}`)},
+		{ID: "aws/" + typ + "/us-east-1/used", Type: typ, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"DomainName":"a.example.com","InUseBy":["arn:aws:elasticloadbalancing:us-east-1:1:loadbalancer/app/x/1"]}`)},
+		{ID: "aws/" + typ + "/us-east-1/free", Type: typ, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"DomainName":"b.example.com","InUseBy":[]}`)},
 	}, NewACM(), typ, NameFromProperty("DomainName"), SkipWhenSet("InUseBy"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
@@ -451,8 +451,8 @@ func TestSkipWhenSetLeavesOutWhatIsInUse(t *testing.T) {
 func TestJoinedIdentityReportsAndMatchesTheJoinedProperties(t *testing.T) {
 	const typ = "AWS::Events::Rule"
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/us-east-1/a", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"EventBusName":"default","Name":"keep-me"}`)},
-		{ID: "aws/" + typ + "/us-east-1/b", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"EventBusName":"orders","Name":"drop-me"}`)},
+		{ID: "aws/" + typ + "/us-east-1/a", Type: typ, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"EventBusName":"default","Name":"keep-me"}`)},
+		{ID: "aws/" + typ + "/us-east-1/b", Type: typ, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"EventBusName":"orders","Name":"drop-me"}`)},
 	}, NewEventBridgeRule(), typ, JoinedIdentity("|", "EventBusName", "Name"))
 	cfg := config.Config{}
 	cfg.EventBridgeRule.IncludeRule.NamesRegExp = matching(`^orders\|`)
@@ -470,9 +470,9 @@ func TestJoinedIdentityReportsAndMatchesTheJoinedProperties(t *testing.T) {
 func TestSkipTypeWhenSetLeavesOutWhatAGroupHolds(t *testing.T) {
 	const group, cluster = "AWS::ElastiCache::ReplicationGroup", "AWS::ElastiCache::CacheCluster"
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + group + "/us-east-1/rg", Type: group, Scope: "us-east-1", Name: "rg", Deletable: true, FullData: json.RawMessage(`{"ReplicationGroupId":"rg"}`)},
-		{ID: "aws/" + cluster + "/us-east-1/rg-001", Type: cluster, Scope: "us-east-1", Name: "rg-001", Deletable: true, FullData: json.RawMessage(`{"ReplicationGroupId":"rg"}`)},
-		{ID: "aws/" + cluster + "/us-east-1/solo", Type: cluster, Scope: "us-east-1", Name: "solo", Deletable: true, FullData: json.RawMessage(`{}`)},
+		{ID: "aws/" + group + "/us-east-1/rg", Type: group, Scope: "us-east-1", Name: "rg", Deletable: true, Properties: json.RawMessage(`{"ReplicationGroupId":"rg"}`)},
+		{ID: "aws/" + cluster + "/us-east-1/rg-001", Type: cluster, Scope: "us-east-1", Name: "rg-001", Deletable: true, Properties: json.RawMessage(`{"ReplicationGroupId":"rg"}`)},
+		{ID: "aws/" + cluster + "/us-east-1/solo", Type: cluster, Scope: "us-east-1", Name: "solo", Deletable: true, Properties: json.RawMessage(`{}`)},
 	}, NewElasticaches(), group, AlsoList(cluster), SkipTypeWhenSet(cluster, "ReplicationGroupId"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
@@ -484,13 +484,13 @@ func TestSkipTypeWhenSetLeavesOutWhatAGroupHolds(t *testing.T) {
 func TestSkipWhenNamedByLeavesOutWhatADefaultVPCUses(t *testing.T) {
 	const dhcp, vpc = "AWS::EC2::DHCPOptions", "AWS::EC2::VPC"
 	listed := []clouddriver.Resource{
-		{ID: "aws/" + dhcp + "/us-east-1/dopt-default", CloudID: "dopt-default", Type: dhcp, Scope: "us-east-1", Deletable: true},
-		{ID: "aws/" + dhcp + "/us-east-1/dopt-mine", CloudID: "dopt-mine", Type: dhcp, Scope: "us-east-1", Deletable: true},
-		{ID: "aws/" + vpc + "/us-east-1/vpc-1", CloudID: "vpc-1", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":true,"DhcpOptionsId":"dopt-default"}`)},
-		{ID: "aws/" + vpc + "/us-east-1/vpc-2", CloudID: "vpc-2", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":false,"DhcpOptionsId":"dopt-mine"}`)},
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-default", NativeID: "dopt-default", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-mine", NativeID: "dopt-mine", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-1", NativeID: "vpc-1", Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"IsDefault":true,"DhcpOptionsId":"dopt-default"}`)},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-2", NativeID: "vpc-2", Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"IsDefault":false,"DhcpOptionsId":"dopt-mine"}`)},
 		// A VPC whose IsDefault the driver did not report may be a default one, so its set is kept.
-		{ID: "aws/" + dhcp + "/us-east-1/dopt-unsure", CloudID: "dopt-unsure", Type: dhcp, Scope: "us-east-1", Deletable: true},
-		{ID: "aws/" + vpc + "/us-east-1/vpc-3", CloudID: "vpc-3", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"DhcpOptionsId":"dopt-unsure"}`)},
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-unsure", NativeID: "dopt-unsure", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-3", NativeID: "vpc-3", Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"DhcpOptionsId":"dopt-unsure"}`)},
 	}
 	r := driverBacked(t, listed, NewEC2DhcpOptions(), dhcp, SkipWhenNamedBy(vpc, "DhcpOptionsId", "IsDefault", "true"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
@@ -505,7 +505,7 @@ func TestFirstSeenAgeFromNextRunLeavesOutWhatItFirstSees(t *testing.T) {
 	seen := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	r := driverBacked(t, []clouddriver.Resource{
 		{ID: "aws/" + typ + "/us-east-1/old", Type: typ, Scope: "us-east-1", Name: "old", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
-		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, FullData: json.RawMessage(`{}`)},
+		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, Properties: json.RawMessage(`{}`)},
 	}, NewECSClusters(), typ, FirstSeenAgeFromNextRun())
 	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
 	ids, err := r.GetAndSetIdentifiers(run, config.Config{})
@@ -539,8 +539,8 @@ func TestAlsoDeleteDeletesManyReferencesInCallsOfAHundred(t *testing.T) {
 func TestNameFromPropertyWithoutMatchesTheURLWithNoScheme(t *testing.T) {
 	const typ = "AWS::IAM::OIDCProvider"
 	r := driverBacked(t, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/global/arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com", Type: typ, Scope: "global", Deletable: true, FullData: json.RawMessage(`{"Url":"https://token.actions.githubusercontent.com"}`)},
-		{ID: "aws/" + typ + "/global/arn:aws:iam::1:oidc-provider/oidc.example.com", Type: typ, Scope: "global", Deletable: true, FullData: json.RawMessage(`{"Url":"https://oidc.example.com"}`)},
+		{ID: "aws/" + typ + "/global/arn:aws:iam::1:oidc-provider/token.actions.githubusercontent.com", Type: typ, Scope: "global", Deletable: true, Properties: json.RawMessage(`{"Url":"https://token.actions.githubusercontent.com"}`)},
+		{ID: "aws/" + typ + "/global/arn:aws:iam::1:oidc-provider/oidc.example.com", Type: typ, Scope: "global", Deletable: true, Properties: json.RawMessage(`{"Url":"https://oidc.example.com"}`)},
 	}, NewOIDCProviders(), typ, Global(), NameFromPropertyWithout("Url", "https://"))
 	cfg := config.Config{OIDCProvider: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: matching(`^token\.actions\.githubusercontent\.com$`)}}}
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)

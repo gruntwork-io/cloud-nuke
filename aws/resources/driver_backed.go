@@ -53,12 +53,12 @@ type driverOptions struct {
 	lift       bool
 	// also are the driver types whose resources that reference one being deleted go first.
 	also []string
-	// keep holds each rule a resource's full data must meet to be listed.
+	// keep holds each rule a resource's properties must meet to be listed.
 	keep []func(clouddriver.Resource) bool
 }
 
-// fullData reports whether a list must ask for each resource's full data, which an option reads.
-func (o driverOptions) fullData() bool {
+// includeProperties reports whether a list must ask for each resource's properties, which an option reads.
+func (o driverOptions) includeProperties() bool {
 	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != ""
 }
 
@@ -313,7 +313,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		Lister: func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
 			var found []clouddriver.Resource
 			for _, typ := range append([]string{driverType}, o.alsoList...) {
-				more, unread, err := d.List(ctx, typ, []string{scope.Region}, o.fullData())
+				more, unread, err := d.List(ctx, typ, []string{scope.Region}, o.includeProperties())
 				if err != nil {
 					return nil, err
 				}
@@ -338,8 +338,8 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			}
 			var keep []*string
 			for _, one := range found {
-				ident := one.CloudID
-				if named[one.CloudID] {
+				ident := one.NativeID
+				if named[one.NativeID] {
 					logging.Debugf("Skipping %s: a resource the run keeps names it", ident)
 					continue
 				}
@@ -417,7 +417,7 @@ func (o driverOptions) name(one clouddriver.Resource) string {
 	case one.Name != "":
 		return one.Name
 	default:
-		return one.CloudID
+		return one.NativeID
 	}
 }
 
@@ -564,7 +564,7 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
 		t, err := util.ParseTimestamp(aws.String(v))
 		if err != nil {
-			logging.Debugf("Reading the first-seen tag of %s: %v", one.CloudID, err)
+			logging.Debugf("Reading the first-seen tag of %s: %v", one.NativeID, err)
 			return nil, false
 		}
 		return t, false
@@ -581,7 +581,7 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 		tags = cur
 	}
 	if err := d.Update(ctx, one.ID, map[string]any{"Tags": tags}); err != nil {
-		logging.Debugf("Stamping the first-seen tag on %s: %v", one.CloudID, err)
+		logging.Debugf("Stamping the first-seen tag on %s: %v", one.NativeID, err)
 		return nil, false
 	}
 	return &now, true

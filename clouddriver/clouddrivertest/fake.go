@@ -95,9 +95,9 @@ func serve(resources []clouddriver.Resource) {
 			answer(map[string]any{})
 		case "list":
 			var p struct {
-				Type     string   `json:"type"`
-				Scopes   []string `json:"scopes"`
-				FullData bool     `json:"fullData"`
+				Type              string   `json:"type"`
+				Scopes            []string `json:"scopes"`
+				IncludeProperties bool     `json:"includeProperties"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			n := 0
@@ -111,9 +111,9 @@ func serve(resources []clouddriver.Resource) {
 					continue
 				}
 				n++
-				// A resource carries its full data only when the list asks for it, as the driver's does.
-				if !p.FullData {
-					r.FullData = nil
+				// A resource carries its properties only when the list asks for them, as the driver's does.
+				if !p.IncludeProperties {
+					r.Properties = nil
 				}
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"request": req.ID, "resource": r}})
 			}

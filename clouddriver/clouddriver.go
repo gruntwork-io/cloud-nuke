@@ -31,11 +31,15 @@ func EnvVar(cloud string) string { return "CLOUD_NUKE_DRIVER_" + strings.ToUpper
 // Path is the driver binary for cloud, such as "aws", or "" when cloud-nuke should use its own code.
 func Path(cloud string) string { return os.Getenv(EnvVar(cloud)) }
 
-// Resource is one resource a list returned, with the common fields every driver reports. ID is the
-// driver's own, which only the driver reads; CloudID is the cloud's, as AWS names the resource.
+// Resource is one resource a list returned, with the common fields every driver reports. It has
+// four identities: ID is the driver's address for it, such as aws/AWS::EC2::VPC/us-east-1/vpc-0abc,
+// which every driver call takes; NativeID is what the cloud's own API calls it, such as vpc-0abc,
+// which cloud-nuke reports; UID names this incarnation and is never reused, so a delete checks it;
+// Name is a label from the type's name property, which names_regex matches unless an option says
+// otherwise.
 type Resource struct {
 	ID                 string            `json:"id"`
-	CloudID            string            `json:"cloudId"`
+	NativeID           string            `json:"nativeId"`
 	Type               string            `json:"type"`
 	Scope              string            `json:"scope"`
 	Name               string            `json:"name"`
@@ -47,8 +51,8 @@ type Resource struct {
 	Liftable           bool              `json:"liftable"`
 	// References are the other resources this one names, by their driver IDs.
 	References []Reference `json:"references"`
-	// FullData is the cloud's own description of the resource, when the list asked for it.
-	FullData json.RawMessage `json:"fullData"`
+	// Properties is the cloud's own description of the resource, when the list asked for it.
+	Properties json.RawMessage `json:"properties"`
 }
 
 // Reference is one resource another names, and the property that names it.
@@ -57,11 +61,11 @@ type Reference struct {
 	Property string `json:"property"`
 }
 
-// Property reads a dotted path, such as Status.Code, out of r's full data, or nil when it holds
+// Property reads a dotted path, such as Status.Code, out of r's properties, or nil when it holds
 // nothing there.
 func (r Resource) Property(path string) any {
 	var v any
-	if json.Unmarshal(r.FullData, &v) != nil {
+	if json.Unmarshal(r.Properties, &v) != nil {
 		return nil
 	}
 	for _, k := range strings.Split(path, ".") {
@@ -323,16 +327,16 @@ func (d *Client) forget(id int) {
 	delete(d.items, id)
 }
 
-// List lists typ in scopes, region names on AWS, or "all", with each resource's full data when
-// fullData is set. It returns every resource read, and the scopes the driver could not read, which
+// List lists typ in scopes, region names on AWS, or "all", with each resource's properties when
+// includeProperties is set. It returns every resource read, and the scopes the driver could not read, which
 // hold resources the run cannot see.
-func (d *Client) List(ctx context.Context, typ string, scopes any, fullData bool) ([]Resource, []Scope, error) {
+func (d *Client) List(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
 	var result struct {
 		Scopes []Scope `json:"scopes"`
 	}
 	params := map[string]any{"type": typ, "scopes": scopes}
-	if fullData {
-		params["fullData"] = true
+	if includeProperties {
+		params["includeProperties"] = true
 	}
 	id, err := d.request(ctx, "list", params, &result)
 	d.mu.Lock()
