@@ -244,14 +244,14 @@ func TestADeleteExpectsTheResourceItsListRead(t *testing.T) {
 	replaced.UID = "AROA0"
 	results, err := d.Delete(context.Background(), []clouddriver.Resource{replaced}, false)
 	require.NoError(t, err)
-	require.Equal(t, "conflict", results[0].Error.Kind, "a role recreated under the same name since the list")
+	require.Equal(t, "expectMismatch", results[0].Error.Kind, "a role recreated under the same name since the list")
 
 	older := listed
 	earlier := at.Add(-time.Hour)
 	older.CreatedAt = &earlier
 	results, err = d.Delete(context.Background(), []clouddriver.Resource{older}, false)
 	require.NoError(t, err)
-	require.Equal(t, "conflict", results[0].Error.Kind, "a role created at another time than the list read")
+	require.Equal(t, "expectMismatch", results[0].Error.Kind, "a role created at another time than the list read")
 
 	results, err = d.Delete(context.Background(), []clouddriver.Resource{listed}, false)
 	require.NoError(t, err)
@@ -348,7 +348,7 @@ func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
 	seen := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	r := driverBacked(t, []clouddriver.Resource{
 		{ID: "aws/" + typ + "/us-east-1/old", Type: typ, Scope: "us-east-1", Name: "old", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
-		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, Tags: map[string]string{"team": "a"}, Properties: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
+		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", UID: "u-new", Deletable: true, Tags: map[string]string{"team": "a"}, Properties: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
 	}, NewSNSTopic(), typ, FirstSeenAge())
 	older := time.Now().Add(-time.Hour)
 	cfg := config.Config{SNS: config.ResourceType{IncludeRule: config.FilterRule{TimeBefore: &older}}}
@@ -368,6 +368,8 @@ func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
 	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/new "), updates[0])
 	require.Contains(t, updates[0], `{"Key":"team","Value":"a"}`)
 	require.Contains(t, updates[0], util.FirstSeenTagKey)
+	// The stamp expects the topic the list read, so it changes no topic that took its place since.
+	require.Contains(t, updates[0], `expect {"uid":"u-new"}`)
 }
 
 // TimeFromProperty dates a resource by a time in its description, as cloud-nuke's own code dates a
@@ -596,4 +598,17 @@ func TestAlsoDeleteTakesWhatADependentNames(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{"aws/" + attach + "/us-east-1/IGW|vpc-1", gw, v}, clouddrivertest.Deleted(t))
+}
+
+// A resource the driver could not read is left out of the run, since no filter can judge its unknown
+// name and tags and the driver refuses its delete; the others are kept.
+func TestAResourceTheDriverCouldNotReadIsLeftOut(t *testing.T) {
+	const typ = "AWS::IAM::Role"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/global/readable", Type: typ, Scope: "global", Name: "readable", Deletable: true},
+		{ID: "aws/" + typ + "/global/locked", Type: typ, Scope: "global", NotDeletableReason: "the driver could not read it", ReadError: &clouddriver.Error{Kind: "accessDenied", Message: "denied"}},
+	}, NewIAMRoles(), typ, Global())
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"readable"}, ids)
 }

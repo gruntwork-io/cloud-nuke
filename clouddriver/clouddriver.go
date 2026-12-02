@@ -53,6 +53,9 @@ type Resource struct {
 	References []Reference `json:"references"`
 	// Properties is the cloud's own description of the resource, when the list asked for it.
 	Properties json.RawMessage `json:"properties"`
+	// ReadError says why the driver could not read a resource its list found. Its name, tags,
+	// creation time, uid and properties are then unknown rather than empty.
+	ReadError *Error `json:"readError"`
 }
 
 // Reference is one resource another names, and the property that names it.
@@ -249,15 +252,15 @@ func (d *Client) read(out io.Reader) {
 			}
 		case m.Method == "list.item":
 			var item struct {
-				Request  int      `json:"request"`
-				Resource Resource `json:"resource"`
+				RequestID int      `json:"requestId"`
+				Resource  Resource `json:"resource"`
 			}
 			if json.Unmarshal(m.Params, &item) != nil {
 				break
 			}
 			// An item for a request no longer waiting, as one its caller gave up on, is dropped.
-			if _, waiting := d.pending[item.Request]; waiting {
-				d.items[item.Request] = append(d.items[item.Request], item.Resource)
+			if _, waiting := d.pending[item.RequestID]; waiting {
+				d.items[item.RequestID] = append(d.items[item.RequestID], item.Resource)
 			}
 		}
 		d.mu.Unlock()
@@ -362,19 +365,15 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 
 // Delete deletes each listed resource, taking along what its delete cascades to, as cloud-nuke means
 // to remove everything it selected, and turning off first the protections the driver can lift when
-// lift is set. It sends the uid and creation time the list read, so the driver refuses, as a
-// conflict, a resource that was replaced by another of the same name since.
+// lift is set. It sends the uid and creation time the list read, so the driver refuses, as
+// expectMismatch, a resource that was replaced by another of the same name since.
 func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]DeleteResult, error) {
 	ids := make([]any, len(listed))
 	for i, r := range listed {
-		expect := map[string]any{}
-		if r.UID != "" {
-			expect["uid"] = r.UID
+		ids[i] = r.ID
+		if expect := expectOf(r); expect != nil {
+			ids[i] = map[string]any{"id": r.ID, "expect": expect}
 		}
-		if r.CreatedAt != nil {
-			expect["createdAt"] = r.CreatedAt.UTC().Format(time.RFC3339)
-		}
-		ids[i] = map[string]any{"id": r.ID, "expect": expect}
 	}
 	var result struct {
 		Results []DeleteResult `json:"results"`
@@ -389,6 +388,27 @@ func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]De
 
 // Update sets properties of the resource with the driver ID id, as a JSON merge patch of its
 // top-level properties.
-func (d *Client) Update(ctx context.Context, id string, patch map[string]any) error {
-	return d.call(ctx, "update", map[string]any{"id": id, "patch": patch}, nil)
+func (d *Client) Update(ctx context.Context, r Resource, patch map[string]any) error {
+	params := map[string]any{"id": r.ID, "patch": patch}
+	if expect := expectOf(r); expect != nil {
+		params["expect"] = expect
+	}
+	return d.call(ctx, "update", params, nil)
+}
+
+// expectOf is what the driver checks a change of r against, so it changes no resource that took r's
+// place since the list: the uid and creation time the list read, or nil when it read neither, since
+// the driver refuses an empty expect.
+func expectOf(r Resource) map[string]any {
+	expect := map[string]any{}
+	if r.UID != "" {
+		expect["uid"] = r.UID
+	}
+	if r.CreatedAt != nil {
+		expect["createdAt"] = r.CreatedAt.UTC().Format(time.RFC3339)
+	}
+	if len(expect) == 0 {
+		return nil
+	}
+	return expect
 }

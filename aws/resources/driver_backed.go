@@ -339,6 +339,12 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			var keep []*string
 			for _, one := range found {
 				ident := one.NativeID
+				// No filter can judge a resource whose name and tags are unknown, and the driver
+				// will not delete it, so it is left out where a person sees why.
+				if one.ReadError != nil {
+					logging.Warnf("Skipping %s: the cloud driver could not read it: %v", ident, one.ReadError)
+					continue
+				}
 				if named[one.NativeID] {
 					logging.Debugf("Skipping %s: a resource the run keeps names it", ident)
 					continue
@@ -580,7 +586,7 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 		cur[util.FirstSeenTagKey] = stamp
 		tags = cur
 	}
-	if err := d.Update(ctx, one.ID, map[string]any{"Tags": tags}); err != nil {
+	if err := d.Update(ctx, one, map[string]any{"Tags": tags}); err != nil {
 		logging.Debugf("Stamping the first-seen tag on %s: %v", one.NativeID, err)
 		return nil, false
 	}
