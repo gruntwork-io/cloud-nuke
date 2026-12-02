@@ -1,6 +1,7 @@
 package resources
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"regexp"
@@ -24,11 +25,18 @@ type DriverBackedOption func(*driverOptions)
 type driverOptions struct {
 	byName     bool
 	identProps []string
-	nameTag    string
-	nameOrTag  bool
-	nameProp   string
-	firstSeen  bool
-	timeProp   string
+	identSep   string
+	joinedName bool
+	// namedBy are the rules by which a resource another type names is left out.
+	namedBy   []namedBy
+	nameTag   string
+	nameOrTag bool
+	noName    bool
+	nameProp  string
+	firstSeen bool
+	timeProp  string
+	// alsoList are more driver types whose resources the type lists, reports and deletes as its own.
+	alsoList []string
 	// defaultOnly reads a run's default_only for an EC2 type; defaultProp names the resource's own
 	// property that says it is a default, and byVPC that a default is one in a default VPC.
 	defaultOnly  func(config.Config) bool
@@ -49,6 +57,12 @@ type driverOptions struct {
 // fullData reports whether a list must ask for each resource's full data, which an option reads.
 func (o driverOptions) fullData() bool {
 	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != ""
+}
+
+// AlsoList lists each of driverTypes too, as resources of the same cloud-nuke type, as cloud-nuke's
+// own code lists Cloud Map's private DNS, public DNS and HTTP namespaces as one type.
+func AlsoList(driverTypes ...string) DriverBackedOption {
+	return func(o *driverOptions) { o.alsoList = append(o.alsoList, driverTypes...) }
 }
 
 // DefaultsBy has a run whose config sets default_only for the type, as defaults-aws does, keep only
@@ -94,6 +108,40 @@ func IdentifyByProperty(paths ...string) DriverBackedOption {
 	return func(o *driverOptions) { o.identProps = paths }
 }
 
+// NoName has the config's names_regex see an empty name, as cloud-nuke's own code names a type it
+// reads no name for, such as an EBS snapshot.
+func NoName() DriverBackedOption { return func(o *driverOptions) { o.noName = true } }
+
+// JoinedIdentity reports each resource by properties of it joined by sep, and has the config's
+// names_regex match the same, as cloud-nuke's own code reports an EventBridge rule as bus|rule.
+func JoinedIdentity(sep string, paths ...string) DriverBackedOption {
+	return func(o *driverOptions) { o.identProps, o.identSep, o.joinedName = paths, sep, true }
+}
+
+// SkipTypeWhenSet leaves out a resource of driverType, one AlsoList lists, whose property at path
+// holds anything, as cloud-nuke's own code leaves out an ElastiCache cluster a replication group
+// holds, which the group's delete takes.
+func SkipTypeWhenSet(driverType, path string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
+			if r.Type != driverType {
+				return true
+			}
+			v := r.Property(path)
+			return v == nil || v == ""
+		})
+	}
+}
+
+type namedBy struct{ driverType, path, condPath, condValue string }
+
+// SkipWhenNamedBy leaves out a resource whose cloud identifier a resource of driverType in the same
+// region holds at path, among those whose property at condPath is condValue, as cloud-nuke's own code
+// leaves out a DHCP options set a default VPC uses.
+func SkipWhenNamedBy(driverType, path, condPath, condValue string) DriverBackedOption {
+	return func(o *driverOptions) { o.namedBy = append(o.namedBy, namedBy{driverType, path, condPath, condValue}) }
+}
+
 // NameFromTagOrName has the config's names_regex match the value of the tag key, or the resource's
 // name when it has no such tag, as cloud-nuke's own code names a network firewall.
 func NameFromTagOrName(key string) DriverBackedOption {
@@ -108,6 +156,26 @@ func SkipWhenMatches(path, pattern string) DriverBackedOption {
 		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
 			v, ok := r.Property(path).(string)
 			return !ok || !re.MatchString(v)
+		})
+	}
+}
+
+// SkipWhenSet leaves out a resource whose property at path holds anything, as cloud-nuke's own code
+// leaves out an ACM certificate something still uses.
+func SkipWhenSet(path string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
+			switch v := r.Property(path).(type) {
+			case nil:
+				return true
+			case string:
+				return v == ""
+			case []any:
+				return len(v) == 0
+			case map[string]any:
+				return len(v) == 0
+			}
+			return false
 		})
 	}
 }
@@ -227,14 +295,22 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		}),
 		ConfigGetter: configGetter,
 		Lister: func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
-			found, unread, err := d.List(ctx, driverType, []string{scope.Region}, o.fullData())
+			var found []clouddriver.Resource
+			for _, typ := range append([]string{driverType}, o.alsoList...) {
+				more, unread, err := d.List(ctx, typ, []string{scope.Region}, o.fullData())
+				if err != nil {
+					return nil, err
+				}
+				if len(unread) > 0 {
+					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", typ, scope.Region, unread[0].Error)
+				}
+				found = append(found, more...)
+			}
+			used, err := o.referenced(ctx, d, scope.Region)
 			if err != nil {
 				return nil, err
 			}
-			if len(unread) > 0 {
-				return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", driverType, scope.Region, unread[0].Error)
-			}
-			used, err := o.referenced(ctx, d, scope.Region)
+			named, err := o.named(ctx, d, scope.Region)
 			if err != nil {
 				return nil, err
 			}
@@ -247,6 +323,10 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			var keep []*string
 			for _, one := range found {
 				ident := one.CloudID
+				if named[one.CloudID] {
+					logging.Debugf("Skipping %s: a resource the run keeps names it", ident)
+					continue
+				}
 				if used[one.ID] {
 					logging.Debugf("Skipping %s: another resource still uses it", ident)
 					continue
@@ -271,11 +351,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				case o.byName:
 					ident = one.Name
 				case len(o.identProps) > 0:
-					parts := make([]string, len(o.identProps))
-					for i, p := range o.identProps {
-						parts[i] = fmt.Sprint(one.Property(p))
-					}
-					ident = strings.Join(parts, ":")
+					ident = o.joined(one)
 				}
 				at := one.CreatedAt
 				if o.timeProp != "" {
@@ -303,6 +379,10 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 // code names such a type.
 func (o driverOptions) name(one clouddriver.Resource) string {
 	switch {
+	case o.noName:
+		return ""
+	case o.joinedName:
+		return o.joined(one)
 	case o.nameTag != "" && (!o.nameOrTag || one.Tags[o.nameTag] != ""):
 		return one.Tags[o.nameTag]
 	case o.nameProp != "":
@@ -500,4 +580,35 @@ func (n *nativeWhen) GetAndSetIdentifiers(ctx context.Context, c config.Config) 
 		n.chosen = n.native
 	}
 	return n.chosen.GetAndSetIdentifiers(ctx, c)
+}
+
+// joined is one's properties at o.identProps joined by o.identSep, ":" when none is set.
+func (o driverOptions) joined(one clouddriver.Resource) string {
+	parts := make([]string, len(o.identProps))
+	for i, p := range o.identProps {
+		parts[i] = fmt.Sprint(one.Property(p))
+	}
+	return strings.Join(parts, cmp.Or(o.identSep, ":"))
+}
+
+// named holds each cloud identifier a resource of a type o.namedBy names under its condition.
+func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, n := range o.namedBy {
+		found, unread, err := d.List(ctx, n.driverType, []string{region}, true)
+		if err == nil && len(unread) > 0 {
+			err = unread[0].Error
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it names: %w", n.driverType, region, err)
+		}
+		for _, r := range found {
+			if fmt.Sprint(r.Property(n.condPath)) == n.condValue {
+				if v, ok := r.Property(n.path).(string); ok {
+					out[v] = true
+				}
+			}
+		}
+	}
+	return out, nil
 }

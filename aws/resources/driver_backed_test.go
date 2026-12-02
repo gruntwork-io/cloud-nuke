@@ -412,3 +412,82 @@ func TestDefaultOnlyKeepsOnlyDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"nat-1"}, ids)
 }
+
+// AlsoList lists several driver types as one cloud-nuke type, and deletes each through the driver.
+func TestAlsoListListsSeveralDriverTypesAsOne(t *testing.T) {
+	const private, http = "AWS::ServiceDiscovery::PrivateDnsNamespace", "AWS::ServiceDiscovery::HttpNamespace"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + private + "/us-east-1/ns-1", Type: private, Scope: "us-east-1", Name: "a", Deletable: true},
+		{ID: "aws/" + http + "/us-east-1/ns-2", Type: http, Scope: "us-east-1", Name: "b", Deletable: true},
+	}, NewCloudMapNamespaces(), private, AlsoList(http))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"ns-1", "ns-2"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.NoError(t, results[1].Error)
+	require.Equal(t, []string{"aws/" + private + "/us-east-1/ns-1", "aws/" + http + "/us-east-1/ns-2"}, clouddrivertest.Deleted(t))
+}
+
+// SkipWhenSet leaves out a resource whose property holds anything, as cloud-nuke's own code leaves out
+// a certificate in use.
+func TestSkipWhenSetLeavesOutWhatIsInUse(t *testing.T) {
+	const typ = "AWS::CertificateManager::Certificate"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/used", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"DomainName":"a.example.com","InUseBy":["arn:aws:elasticloadbalancing:us-east-1:1:loadbalancer/app/x/1"]}`)},
+		{ID: "aws/" + typ + "/us-east-1/free", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"DomainName":"b.example.com","InUseBy":[]}`)},
+	}, NewACM(), typ, NameFromProperty("DomainName"), SkipWhenSet("InUseBy"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"free"}, ids)
+}
+
+// JoinedIdentity reports and matches a resource by properties joined by a separator, as cloud-nuke's
+// own code reports an EventBridge rule as bus|rule.
+func TestJoinedIdentityReportsAndMatchesTheJoinedProperties(t *testing.T) {
+	const typ = "AWS::Events::Rule"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/a", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"EventBusName":"default","Name":"keep-me"}`)},
+		{ID: "aws/" + typ + "/us-east-1/b", Type: typ, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"EventBusName":"orders","Name":"drop-me"}`)},
+	}, NewEventBridgeRule(), typ, JoinedIdentity("|", "EventBusName", "Name"))
+	cfg := config.Config{}
+	cfg.EventBridgeRule.IncludeRule.NamesRegExp = matching(`^orders\|`)
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"orders|drop-me"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{"aws/" + typ + "/us-east-1/b"}, clouddrivertest.Deleted(t))
+}
+
+// SkipTypeWhenSet leaves out a resource of one listed type whose property holds anything, as
+// cloud-nuke's own code leaves out an ElastiCache cluster its replication group holds.
+func TestSkipTypeWhenSetLeavesOutWhatAGroupHolds(t *testing.T) {
+	const group, cluster = "AWS::ElastiCache::ReplicationGroup", "AWS::ElastiCache::CacheCluster"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + group + "/us-east-1/rg", Type: group, Scope: "us-east-1", Name: "rg", Deletable: true, FullData: json.RawMessage(`{"ReplicationGroupId":"rg"}`)},
+		{ID: "aws/" + cluster + "/us-east-1/rg-001", Type: cluster, Scope: "us-east-1", Name: "rg-001", Deletable: true, FullData: json.RawMessage(`{"ReplicationGroupId":"rg"}`)},
+		{ID: "aws/" + cluster + "/us-east-1/solo", Type: cluster, Scope: "us-east-1", Name: "solo", Deletable: true, FullData: json.RawMessage(`{}`)},
+	}, NewElasticaches(), group, AlsoList(cluster), SkipTypeWhenSet(cluster, "ReplicationGroupId"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"rg", "solo"}, ids)
+}
+
+// SkipWhenNamedBy leaves out a resource a default VPC names, as cloud-nuke's own code leaves out a
+// DHCP options set a default VPC uses, and fails rather than guess when those VPCs cannot be read.
+func TestSkipWhenNamedByLeavesOutWhatADefaultVPCUses(t *testing.T) {
+	const dhcp, vpc = "AWS::EC2::DHCPOptions", "AWS::EC2::VPC"
+	listed := []clouddriver.Resource{
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-default", CloudID: "dopt-default", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-mine", CloudID: "dopt-mine", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-1", CloudID: "vpc-1", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":true,"DhcpOptionsId":"dopt-default"}`)},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-2", CloudID: "vpc-2", Type: vpc, Scope: "us-east-1", Deletable: true, FullData: json.RawMessage(`{"IsDefault":false,"DhcpOptionsId":"dopt-mine"}`)},
+	}
+	r := driverBacked(t, listed, NewEC2DhcpOptions(), dhcp, SkipWhenNamedBy(vpc, "DhcpOptionsId", "IsDefault", "true"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"dopt-mine"}, ids)
+}
