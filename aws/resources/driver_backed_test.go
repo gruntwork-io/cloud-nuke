@@ -562,6 +562,8 @@ func TestAlsoDeleteReachesThroughAnotherTypeButNotItsOwn(t *testing.T) {
 		{ID: "aws/" + eni + "/us-east-1/eni-1", Type: eni, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: sn, Property: "SubnetId"}}},
 		{ID: inSG, Type: sg, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
 		{ID: "aws/" + sg + "/us-east-1/sg-2", Type: sg, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "VpcId"}, {ID: inSG, Property: "SecurityGroupIngress.SourceSecurityGroupId"}}},
+		// The VPC's default group goes only with the VPC.
+		{ID: "aws/" + sg + "/us-east-1/sg-default", Type: sg, Scope: "us-east-1", NotDeletableReason: "it is its VPC's default security group", References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
 	}, NewEC2VPC(), vpc, NameFromTag("Name"), AlsoDelete(eni), AlsoDelete(sg), AlsoDelete(subnet))
 	cfg := config.Config{VPC: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}}
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)

@@ -500,9 +500,15 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 		var refs []clouddriver.Resource
 		for _, r := range found[typ] {
 			through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, direct[other]) })
-			if direct[typ][r.ID] || through {
-				refs = append(refs, r)
+			if !direct[typ][r.ID] && !through {
+				continue
 			}
+			// What AWS deletes only with the resource, as a VPC's main route table, goes with it.
+			if !r.Deletable {
+				logging.Debugf("Leaving %s to go with what it references: %s", r.ID, r.NotDeletableReason)
+				continue
+			}
+			refs = append(refs, r)
 		}
 		// The driver refuses a delete of more than 100 IDs whole.
 		for batch := range slices.Chunk(refs, 100) {
