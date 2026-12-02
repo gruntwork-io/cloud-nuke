@@ -85,6 +85,9 @@ func (r Resource) Property(path string) any {
 type Scope struct {
 	Scope  string `json:"scope"`
 	Status string `json:"status"`
+	// Reason says why a scope is disabled, and whether it can still hold resources: only notOffered
+	// means it cannot.
+	Reason string `json:"reason"`
 	Error  *Error `json:"error"`
 }
 
@@ -355,9 +358,14 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 		case "unknown":
 			unread = append(unread, sc)
 		case "disabled":
-			// The driver lists nothing in a disabled scope, such as a region where the cloud does not
-			// offer the type to it.
-			logging.Debugf("[cloud driver] %s is disabled in %s", typ, sc.Scope)
+			// The driver lists nothing in a disabled scope. One where the cloud does not offer the type
+			// holds nothing; any other, such as a region where Cloud Control does not serve the type,
+			// may hold resources the run cannot see, so a person is told.
+			if sc.Reason == "notOffered" {
+				logging.Debugf("[cloud driver] %s is not offered in %s", typ, sc.Scope)
+			} else {
+				logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, sc.Scope, sc.Reason)
+			}
 		}
 	}
 	return found, unread, nil
