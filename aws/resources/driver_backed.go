@@ -28,6 +28,7 @@ type driverOptions struct {
 	nameOrTag  bool
 	nameProp   string
 	firstSeen  bool
+	timeProp   string
 	// usedBy are the driver types whose resources, by referencing one, keep it from being listed.
 	usedBy     []string
 	global     bool
@@ -41,7 +42,31 @@ type driverOptions struct {
 
 // fullData reports whether a list must ask for each resource's full data, which an option reads.
 func (o driverOptions) fullData() bool {
-	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen
+	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != ""
+}
+
+// TimeFromProperty dates a resource by the time at path in its description when it has one, else by
+// its creation time, as cloud-nuke's own code dates a secret by its last access.
+func TimeFromProperty(path string) DriverBackedOption {
+	return func(o *driverOptions) { o.timeProp = path }
+}
+
+// propertyTime reads a time at path in one's description: RFC 3339 text, or seconds or milliseconds
+// since 1970.
+func propertyTime(one clouddriver.Resource, path string) *time.Time {
+	switch v := one.Property(path).(type) {
+	case string:
+		if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
+			return &t
+		}
+	case float64:
+		t := time.Unix(int64(v), 0)
+		if v > 1e11 {
+			t = time.UnixMilli(int64(v))
+		}
+		return &t
+	}
+	return nil
 }
 
 // IdentifyByProperty has the report show each resource by properties of it, joined by ":", as
@@ -211,6 +236,11 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					ident = strings.Join(parts, ":")
 				}
 				at := one.CreatedAt
+				if o.timeProp != "" {
+					if t := propertyTime(one, o.timeProp); t != nil {
+						at = t
+					}
+				}
 				if at == nil && o.firstSeen {
 					at = firstSeen(ctx, d, one)
 				}

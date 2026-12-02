@@ -367,3 +367,19 @@ func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
 	require.Contains(t, updates[0], `{"Key":"team","Value":"a"}`)
 	require.Contains(t, updates[0], util.FirstSeenTagKey)
 }
+
+// TimeFromProperty dates a resource by a time in its description, as cloud-nuke's own code dates a
+// secret by its last access, and by its creation time when it has none.
+func TestTimeFromPropertyDatesByThePropertyElseCreation(t *testing.T) {
+	const typ = "AWS::SecretsManager::Secret"
+	created := time.Now().Add(-48 * time.Hour)
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/used", Type: typ, Scope: "us-east-1", Name: "used", CreatedAt: &created, Deletable: true, FullData: json.RawMessage(`{"LastAccessedDate":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)},
+		{ID: "aws/" + typ + "/us-east-1/idle", Type: typ, Scope: "us-east-1", Name: "idle", CreatedAt: &created, Deletable: true, FullData: json.RawMessage(`{}`)},
+	}, NewSecretsManagerSecrets(), typ, TimeFromProperty("LastAccessedDate"))
+	cutoff := time.Now().Add(-24 * time.Hour)
+	cfg := config.Config{SecretsManager: config.ResourceType{IncludeRule: config.FilterRule{TimeBefore: &cutoff}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"idle"}, ids, "a secret accessed today is not old, though it was made two days ago")
+}
