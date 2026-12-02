@@ -26,6 +26,9 @@ func (ids *IDs) Put(ident string, r Resource) {
 	ids.m[ident] = r
 }
 
+// Listed is the resource the run reports as ident.
+func (ids *IDs) Listed(ident string) Resource { return ids.get(ident) }
+
 func (ids *IDs) get(ident string) Resource {
 	ids.mu.Lock()
 	defer ids.mu.Unlock()
@@ -33,9 +36,10 @@ func (ids *IDs) get(ident string) Resource {
 }
 
 // Nuker deletes what the run reports as each identifier through the driver, in one call that allows
-// cascades, as cloud-nuke means to remove everything it selected. A resource already gone, or one the
-// cloud keeps restorable for a while, counts as deleted.
-func (ids *IDs) Nuker() resource.NukerFunc[*Client] {
+// cascades, as cloud-nuke means to remove everything it selected, and that turns off the protections
+// the driver can lift first when lift is set. A resource already gone, or one the cloud keeps
+// restorable for a while, counts as deleted.
+func (ids *IDs) Nuker(lift bool) resource.NukerFunc[*Client] {
 	return resource.BulkResultDeleter(func(ctx context.Context, c *Client, idents []string) []resource.NukeResult {
 		listed := make([]Resource, len(idents))
 		driverIDs := make([]string, len(idents))
@@ -43,7 +47,7 @@ func (ids *IDs) Nuker() resource.NukerFunc[*Client] {
 			listed[i] = ids.get(ident)
 			driverIDs[i] = listed[i].ID
 		}
-		outcomes, err := c.Delete(ctx, listed)
+		outcomes, err := c.Delete(ctx, listed, lift)
 		byID := map[string]DeleteResult{}
 		for _, o := range outcomes {
 			byID[o.ID] = o

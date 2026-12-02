@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -241,18 +242,75 @@ func TestADeleteExpectsTheResourceItsListRead(t *testing.T) {
 
 	replaced := listed
 	replaced.UID = "AROA0"
-	results, err := d.Delete(context.Background(), []clouddriver.Resource{replaced})
+	results, err := d.Delete(context.Background(), []clouddriver.Resource{replaced}, false)
 	require.NoError(t, err)
 	require.Equal(t, "conflict", results[0].Error.Kind, "a role recreated under the same name since the list")
 
 	older := listed
 	earlier := at.Add(-time.Hour)
 	older.CreatedAt = &earlier
-	results, err = d.Delete(context.Background(), []clouddriver.Resource{older})
+	results, err = d.Delete(context.Background(), []clouddriver.Resource{older}, false)
 	require.NoError(t, err)
 	require.Equal(t, "conflict", results[0].Error.Kind, "a role created at another time than the list read")
 
-	results, err = d.Delete(context.Background(), []clouddriver.Resource{listed})
+	results, err = d.Delete(context.Background(), []clouddriver.Resource{listed}, false)
 	require.NoError(t, err)
 	require.Equal(t, "deleted", results[0].Status)
+}
+
+// The options that read a resource's own description filter on it as cloud-nuke's own code does:
+// a name from a property, a state the resource must hold, and one it must not.
+func TestOptionsThatReadAResourcesFullData(t *testing.T) {
+	const typ = "AWS::Grafana::Workspace"
+	full := func(status, owner, domain string) json.RawMessage {
+		return json.RawMessage(`{"Status":"` + status + `","Owner":{"Type":"` + owner + `"},"Domain":"` + domain + `"}`)
+	}
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/w1", Type: typ, Scope: "us-east-1", Name: "one", Deletable: true, FullData: full("ACTIVE", "SELF", "keep.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w2", Type: typ, Scope: "us-east-1", Name: "two", Deletable: true, FullData: full("CREATING", "SELF", "keep.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w3", Type: typ, Scope: "us-east-1", Name: "three", Deletable: true, FullData: full("ACTIVE", "AWS", "keep.example.com")},
+		{ID: "aws/" + typ + "/us-east-1/w4", Type: typ, Scope: "us-east-1", Name: "four", Deletable: true, FullData: full("ACTIVE", "SELF", "other.example.com")},
+	}, NewGrafana(), typ, OnlyWhen("Status", "ACTIVE"), SkipWhen("Owner.Type", "AWS"), NameFromProperty("Domain"))
+	cfg := config.Config{Grafana: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching(`^keep\.`)}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"w1"}, ids)
+}
+
+// A type whose delete turns off a protection first lists a protected resource the driver can lift,
+// even with SkipUndeletable, and its delete runs; one the driver cannot lift is still left out.
+func TestLiftProtectionsDeletesWhatTheDriverCanLift(t *testing.T) {
+	const typ = "AWS::RDS::DBCluster"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/liftable", Type: typ, Scope: "us-east-1", Name: "liftable", NotDeletableReason: "its deletion protection is on", Liftable: true},
+		{ID: "aws/" + typ + "/us-east-1/stuck", Type: typ, Scope: "us-east-1", Name: "stuck", NotDeletableReason: "AWS manages it"},
+	}, NewDBClusters(), typ, SkipUndeletable(), LiftProtections())
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"liftable"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+}
+
+// AlsoDelete deletes, through the driver and first, what references a resource being deleted, as
+// cloud-nuke's own code releases an instance's Elastic IPs before it terminates the instance, and
+// leaves alone what references a resource the run keeps.
+func TestAlsoDeleteDeletesWhatReferencesTheResourcesFirst(t *testing.T) {
+	const instance, eip = "AWS::EC2::Instance", "AWS::EC2::EIP"
+	vm, kept := "aws/"+instance+"/us-east-1/i-1", "aws/"+instance+"/us-east-1/i-2"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: vm, Type: instance, Scope: "us-east-1", Tags: map[string]string{"Name": "vm"}, Deletable: true},
+		{ID: kept, Type: instance, Scope: "us-east-1", Tags: map[string]string{"Name": "kept"}, Deletable: true},
+		{ID: "aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1", Type: eip, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: vm, Property: "InstanceId"}}},
+		{ID: "aws/" + eip + "/us-east-1/5.6.7.8|eipalloc-2", Type: eip, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: kept, Property: "InstanceId"}}},
+	}, NewEC2Instances(), instance, NameFromTag("Name"), AlsoDelete(eip))
+	cfg := config.Config{EC2: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^vm$")}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"i-1"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{"aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1", vm}, clouddrivertest.Deleted(t))
 }

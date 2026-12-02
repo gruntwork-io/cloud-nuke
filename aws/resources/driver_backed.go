@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,9 +20,53 @@ type DriverBackedOption func(*driverOptions)
 type driverOptions struct {
 	byName     bool
 	nameTag    string
+	nameProp   string
 	global     bool
 	skipLocked bool
+	lift       bool
+	// also are the driver types whose resources that reference one being deleted go first.
+	also []string
+	// keep holds each rule a resource's full data must meet to be listed.
+	keep []func(clouddriver.Resource) bool
 }
+
+// fullData reports whether a list must ask for each resource's full data, which an option reads.
+func (o driverOptions) fullData() bool { return o.nameProp != "" || len(o.keep) > 0 }
+
+// NameFromProperty has the config's names_regex match a property of the resource, a dotted path in
+// the cloud's own description of it, as cloud-nuke's own code matches an ACM certificate's
+// DomainName.
+func NameFromProperty(path string) DriverBackedOption {
+	return func(o *driverOptions) { o.nameProp = path }
+}
+
+// OnlyWhen lists a resource only when the property at path holds one of values, as cloud-nuke's own
+// code lists only a Grafana workspace whose Status is ACTIVE.
+func OnlyWhen(path string, values ...string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool { return slices.Contains(values, fmt.Sprint(r.Property(path))) })
+	}
+}
+
+// SkipWhen leaves out a resource whose property at path holds one of values, as cloud-nuke's own
+// code leaves out what AWS manages.
+func SkipWhen(path string, values ...string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool { return !slices.Contains(values, fmt.Sprint(r.Property(path))) })
+	}
+}
+
+// AlsoDelete has a delete first delete, through the driver, every resource of driverType in the
+// region that references one being deleted, as cloud-nuke's own code releases an instance's Elastic
+// IPs before it terminates the instance. A failure there is logged, and the delete goes on.
+func AlsoDelete(driverType string) DriverBackedOption {
+	return func(o *driverOptions) { o.also = append(o.also, driverType) }
+}
+
+// LiftProtections has the delete turn off the protections the driver can lift first, as cloud-nuke's
+// own code turns off an RDS cluster's deletion protection. A resource whose protection the driver
+// cannot lift is listed, and its delete fails.
+func LiftProtections() DriverBackedOption { return func(o *driverOptions) { o.lift = true } }
 
 // Global lists the type in the driver's global scope, as cloud-nuke lists a type that lives in no
 // region, such as a Route 53 CIDR collection, once for the account.
@@ -83,7 +128,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		}),
 		ConfigGetter: r.GetAndSetResourceConfig,
 		Lister: func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
-			found, unread, err := d.List(ctx, driverType, []string{scope.Region})
+			found, unread, err := d.List(ctx, driverType, []string{scope.Region}, o.fullData())
 			if err != nil {
 				return nil, err
 			}
@@ -93,8 +138,11 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			var keep []*string
 			for _, one := range found {
 				ident := one.CloudID
-				if !one.Deletable && o.skipLocked {
+				if !one.Deletable && o.skipLocked && !(o.lift && one.Liftable) {
 					logging.Debugf("Skipping %s: %s", ident, one.NotDeletableReason)
+					continue
+				}
+				if slices.ContainsFunc(o.keep, func(keep func(clouddriver.Resource) bool) bool { return !keep(one) }) {
 					continue
 				}
 				if o.byName {
@@ -108,7 +156,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			}
 			return keep, nil
 		},
-		Nuker: known.Nuker(),
+		Nuker: o.nuker(&known),
 	})
 }
 
@@ -119,6 +167,9 @@ func (o driverOptions) name(one clouddriver.Resource) string {
 	switch {
 	case o.nameTag != "":
 		return one.Tags[o.nameTag]
+	case o.nameProp != "":
+		v, _ := one.Property(o.nameProp).(string)
+		return v
 	case one.Name != "":
 		return one.Name
 	default:
@@ -151,4 +202,55 @@ func accountOf(ctx context.Context, cfg aws.Config) (string, error) {
 	}
 	accounts[creds.AccessKeyID] = aws.ToString(out.Account)
 	return accounts[creds.AccessKeyID], nil
+}
+
+// nuker deletes what the run selected through the driver, after the resources of each type o.also
+// names that reference them.
+func (o driverOptions) nuker(known *clouddriver.IDs) resource.NukerFunc[*clouddriver.Client] {
+	nuke := known.Nuker(o.lift)
+	if len(o.also) == 0 {
+		return nuke
+	}
+	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
+		targets := map[string]bool{}
+		for _, ident := range identifiers {
+			targets[known.Listed(aws.ToString(ident)).ID] = true
+		}
+		for _, dep := range o.also {
+			deleteReferencing(ctx, d, dep, scope.Region, targets)
+		}
+		return nuke(ctx, d, scope, resourceType, identifiers)
+	}
+}
+
+// deleteReferencing deletes every resource of typ in region that references one of targets, logging
+// what it could not.
+func deleteReferencing(ctx context.Context, d *clouddriver.Client, typ, region string, targets map[string]bool) {
+	found, unread, err := d.List(ctx, typ, []string{region}, false)
+	if err == nil && len(unread) > 0 {
+		err = unread[0].Error
+	}
+	if err != nil {
+		logging.Warnf("Could not list %s in %s to delete what references the resources being deleted: %v", typ, region, err)
+		return
+	}
+	var refs []clouddriver.Resource
+	for _, r := range found {
+		if slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool { return targets[ref.ID] }) {
+			refs = append(refs, r)
+		}
+	}
+	if len(refs) == 0 {
+		return
+	}
+	results, err := d.Delete(ctx, refs, false)
+	if err != nil {
+		logging.Warnf("Could not delete the %s that reference the resources being deleted: %v", typ, err)
+		return
+	}
+	for _, res := range results {
+		if res.Error != nil {
+			logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
+		}
+	}
 }

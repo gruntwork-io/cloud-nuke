@@ -44,6 +44,34 @@ type Resource struct {
 	Tags               map[string]string `json:"tags"`
 	Deletable          bool              `json:"deletable"`
 	NotDeletableReason string            `json:"notDeletableReason"`
+	Liftable           bool              `json:"liftable"`
+	// References are the other resources this one names, by their driver IDs.
+	References []Reference `json:"references"`
+	// FullData is the cloud's own description of the resource, when the list asked for it.
+	FullData json.RawMessage `json:"fullData"`
+}
+
+// Reference is one resource another names, and the property that names it.
+type Reference struct {
+	ID       string `json:"id"`
+	Property string `json:"property"`
+}
+
+// Property reads a dotted path, such as Status.Code, out of r's full data, or nil when it holds
+// nothing there.
+func (r Resource) Property(path string) any {
+	var v any
+	if json.Unmarshal(r.FullData, &v) != nil {
+		return nil
+	}
+	for _, k := range strings.Split(path, ".") {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		v = m[k]
+	}
+	return v
 }
 
 // Scope is how a list went in one scope: ok, disabled, or unknown when it could not be read.
@@ -138,8 +166,9 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 		failed[key] = err
 		return nil, err
 	}
-	// Read and delete are all cloud-nuke needs; the driver refuses anything else for the session.
-	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "delete"}, "caller": "cloud-nuke"}
+	// Reading, deleting and turning off a protection before a delete, as cloud-nuke's own code does
+	// for some types, are all it needs; the driver refuses anything else for the session.
+	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "delete", "lift"}, "caller": "cloud-nuke"}
 	if err := d.call(ctx, "configure", params, nil); err != nil {
 		// Closing its input stops the driver.
 		_ = d.in.Close()
@@ -293,13 +322,18 @@ func (d *Client) forget(id int) {
 	delete(d.items, id)
 }
 
-// List lists typ in scopes, region names on AWS, or "all". It returns every resource read, and the
-// scopes the driver could not read, which hold resources the run cannot see.
-func (d *Client) List(ctx context.Context, typ string, scopes any) ([]Resource, []Scope, error) {
+// List lists typ in scopes, region names on AWS, or "all", with each resource's full data when
+// fullData is set. It returns every resource read, and the scopes the driver could not read, which
+// hold resources the run cannot see.
+func (d *Client) List(ctx context.Context, typ string, scopes any, fullData bool) ([]Resource, []Scope, error) {
 	var result struct {
 		Scopes []Scope `json:"scopes"`
 	}
-	id, err := d.request(ctx, "list", map[string]any{"type": typ, "scopes": scopes}, &result)
+	params := map[string]any{"type": typ, "scopes": scopes}
+	if fullData {
+		params["fullData"] = true
+	}
+	id, err := d.request(ctx, "list", params, &result)
 	d.mu.Lock()
 	found := d.items[id]
 	delete(d.items, id)
@@ -322,9 +356,10 @@ func (d *Client) List(ctx context.Context, typ string, scopes any) ([]Resource, 
 }
 
 // Delete deletes each listed resource, taking along what its delete cascades to, as cloud-nuke means
-// to remove everything it selected. It sends the uid and creation time the list read, so the driver
-// refuses, as a conflict, a resource that was replaced by another of the same name since.
-func (d *Client) Delete(ctx context.Context, listed []Resource) ([]DeleteResult, error) {
+// to remove everything it selected, and turning off first the protections the driver can lift when
+// lift is set. It sends the uid and creation time the list read, so the driver refuses, as a
+// conflict, a resource that was replaced by another of the same name since.
+func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]DeleteResult, error) {
 	ids := make([]any, len(listed))
 	for i, r := range listed {
 		expect := map[string]any{}
@@ -339,6 +374,10 @@ func (d *Client) Delete(ctx context.Context, listed []Resource) ([]DeleteResult,
 	var result struct {
 		Results []DeleteResult `json:"results"`
 	}
-	err := d.call(ctx, "delete", map[string]any{"ids": ids, "allowCascade": true}, &result)
+	params := map[string]any{"ids": ids, "allowCascade": true}
+	if lift {
+		params["liftProtections"] = true
+	}
+	err := d.call(ctx, "delete", params, &result)
 	return result.Results, err
 }

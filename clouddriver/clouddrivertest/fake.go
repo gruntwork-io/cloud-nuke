@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,7 +15,18 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 )
 
-const fixtureEnv = "CLOUDDRIVERTEST_RESOURCES"
+const (
+	fixtureEnv = "CLOUDDRIVERTEST_RESOURCES"
+	// deletedEnv names a file the stand-in appends each ID it deletes to, one per line.
+	deletedEnv = "CLOUDDRIVERTEST_DELETED"
+)
+
+// Deleted returns the IDs the stand-in deleted so far in the test, in the order it deleted them.
+func Deleted(t *testing.T) []string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(deletedEnv))
+	return strings.Fields(string(b))
+}
 
 // ServeIfAsked makes the test binary the stand-in driver when a test started it as one, and exits
 // once its input closes. Call it first in TestMain.
@@ -49,6 +61,7 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 		t.Fatal(err)
 	}
 	t.Setenv(fixtureEnv, string(raw))
+	t.Setenv(deletedEnv, filepath.Join(t.TempDir(), "deleted"))
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
 
@@ -72,8 +85,9 @@ func serve(resources []clouddriver.Resource) {
 			answer(map[string]any{})
 		case "list":
 			var p struct {
-				Type   string   `json:"type"`
-				Scopes []string `json:"scopes"`
+				Type     string   `json:"type"`
+				Scopes   []string `json:"scopes"`
+				FullData bool     `json:"fullData"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			n := 0
@@ -87,6 +101,10 @@ func serve(resources []clouddriver.Resource) {
 					continue
 				}
 				n++
+				// A resource carries its full data only when the list asks for it, as the driver's does.
+				if !p.FullData {
+					r.FullData = nil
+				}
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"request": req.ID, "resource": r}})
 			}
 			var scopes []any
@@ -107,7 +125,8 @@ func serve(resources []clouddriver.Resource) {
 						CreatedAt string `json:"createdAt"`
 					} `json:"expect"`
 				} `json:"ids"`
-				AllowCascade bool `json:"allowCascade"`
+				AllowCascade    bool `json:"allowCascade"`
+				LiftProtections bool `json:"liftProtections"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			byID := map[string]clouddriver.Resource{}
@@ -129,7 +148,7 @@ func serve(resources []clouddriver.Resource) {
 				case item.Expect.UID != "" && item.Expect.UID != r.UID,
 					item.Expect.CreatedAt != "" && (r.CreatedAt == nil || item.Expect.CreatedAt != r.CreatedAt.UTC().Format(time.RFC3339)):
 					results = append(results, fail(id, "conflict", id+" is another resource than the one expected"))
-				case !r.Deletable:
+				case !r.Deletable && !(p.LiftProtections && r.Liftable):
 					results = append(results, fail(id, "notDeletable", id+" cannot be deleted"))
 				case strings.HasSuffix(id, "/refused"):
 					results = append(results, fail(id, "dependencyViolation", "something still uses "+id))
@@ -142,6 +161,10 @@ func serve(resources []clouddriver.Resource) {
 					results = append(results, map[string]any{"id": id, "status": "pending"})
 				default:
 					results = append(results, map[string]any{"id": id, "status": "deleted"})
+					if f, err := os.OpenFile(os.Getenv(deletedEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+						_, _ = f.WriteString(id + "\n")
+						_ = f.Close()
+					}
 				}
 			}
 			answer(map[string]any{"results": results})
