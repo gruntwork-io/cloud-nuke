@@ -163,7 +163,7 @@ func serve(resources []clouddriver.Resource) {
 				case item.Expect.UID != "" && item.Expect.UID != r.UID,
 					item.Expect.CreatedAt != "" && (r.CreatedAt == nil || item.Expect.CreatedAt != r.CreatedAt.UTC().Format(time.RFC3339)):
 					results = append(results, fail(id, "conflict", id+" is another resource than the one expected"))
-				case !r.Deletable && !(p.LiftProtections && r.Liftable):
+				case !r.Deletable && (!p.LiftProtections || !r.Liftable):
 					results = append(results, fail(id, "notDeletable", id+" cannot be deleted"))
 				case strings.HasSuffix(id, "/refused"):
 					results = append(results, fail(id, "dependencyViolation", "something still uses "+id))

@@ -347,7 +347,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					logging.Debugf("Skipping %s: another resource still uses it", ident)
 					continue
 				}
-				if !one.Deletable && o.skipLocked && !(o.lift && one.Liftable) {
+				if !one.Deletable && o.skipLocked && (!o.lift || !one.Liftable) {
 					logging.Debugf("Skipping %s: %s", ident, one.NotDeletableReason)
 					continue
 				}
