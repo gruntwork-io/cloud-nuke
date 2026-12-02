@@ -168,7 +168,8 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 	}
 	// Reading, deleting and turning off a protection before a delete, as cloud-nuke's own code does
 	// for some types, are all it needs; the driver refuses anything else for the session.
-	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "delete", "lift"}, "caller": "cloud-nuke"}
+	// Update is only for stamping a first-seen tag on a type the driver cannot date.
+	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "update", "delete", "lift"}, "caller": "cloud-nuke"}
 	if err := d.call(ctx, "configure", params, nil); err != nil {
 		// Closing its input stops the driver.
 		_ = d.in.Close()
@@ -380,4 +381,10 @@ func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]De
 	}
 	err := d.call(ctx, "delete", params, &result)
 	return result.Results, err
+}
+
+// Update sets properties of the resource with the driver ID id, as a JSON merge patch of its
+// top-level properties.
+func (d *Client) Update(ctx context.Context, id string, patch map[string]any) error {
+	return d.call(ctx, "update", map[string]any{"id": id, "patch": patch}, nil)
 }

@@ -314,3 +314,56 @@ func TestAlsoDeleteDeletesWhatReferencesTheResourcesFirst(t *testing.T) {
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{"aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1", vm}, clouddrivertest.Deleted(t))
 }
+
+// The options for identifiers, names and in-use resources match cloud-nuke's own code: a key pair is
+// reported by its KeyPairId, a reserved role is left out, a firewall named by its Name tag or else
+// its name, and a policy a firewall uses is left out.
+func TestOptionsForIdentifiersNamesAndUse(t *testing.T) {
+	const pair, policy, firewall = "AWS::EC2::KeyPair", "AWS::NetworkFirewall::FirewallPolicy", "AWS::NetworkFirewall::Firewall"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + pair + "/us-east-1/k1", Type: pair, Scope: "us-east-1", Name: "k1", Deletable: true, FullData: json.RawMessage(`{"KeyName":"k1","KeyPairId":"key-1"}`)},
+		{ID: "aws/" + pair + "/us-east-1/reserved", Type: pair, Scope: "us-east-1", Name: "reserved", Deletable: true, FullData: json.RawMessage(`{"KeyName":"reserved","KeyPairId":"key-2"}`)},
+	}, NewEC2KeyPairs(), pair, IdentifyByProperty("KeyPairId"), SkipWhenMatches("KeyName", "^reserved$"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"key-1"}, ids)
+
+	used := "aws/" + policy + "/us-east-1/used"
+	r = driverBacked(t, []clouddriver.Resource{
+		{ID: used, Type: policy, Scope: "us-east-1", Name: "used", Deletable: true},
+		{ID: "aws/" + policy + "/us-east-1/free", Type: policy, Scope: "us-east-1", Name: "free", Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + policy + "/us-east-1/tagged", Type: policy, Scope: "us-east-1", Name: "tagged", Tags: map[string]string{"Name": "by-tag"}, Deletable: true},
+		{ID: "aws/" + firewall + "/us-east-1/fw", Type: firewall, Scope: "us-east-1", Name: "fw", Deletable: true, References: []clouddriver.Reference{{ID: used, Property: "FirewallPolicyArn"}}},
+	}, NewNetworkFirewallPolicy(), policy, IdentifyByName(), NameFromTagOrName("Name"), SkipWhenReferencedBy(firewall))
+	cfg := config.Config{NetworkFirewallPolicy: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^(free|by-tag|used)$")}}}
+	ids, err = r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"free", "tagged"}, ids)
+}
+
+// A type the driver cannot date is aged by its first-seen tag: a resource with the tag keeps it, and
+// one without is stamped through the driver, keeping its other tags, and counts as seen now.
+func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
+	const typ = "AWS::SNS::Topic"
+	seen := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/old", Type: typ, Scope: "us-east-1", Name: "old", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
+		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, Tags: map[string]string{"team": "a"}, FullData: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
+	}, NewSNSTopic(), typ, FirstSeenAge())
+	older := time.Now().Add(-time.Hour)
+	cfg := config.Config{SNS: config.ResourceType{IncludeRule: config.FilterRule{TimeBefore: &older}}}
+	// A run with --exclude-first-seen neither reads nor stamps the tag's age for an untagged resource.
+	excluded := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, true)
+	_, err := r.GetAndSetIdentifiers(excluded, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{""}, clouddrivertest.Updated(t), "no stamp with --exclude-first-seen")
+	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+	ids, err := r.GetAndSetIdentifiers(run, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"old"}, ids, "only the topic first seen before the cutoff")
+	updates := clouddrivertest.Updated(t)
+	require.Len(t, updates, 1)
+	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/new "), updates[0])
+	require.Contains(t, updates[0], `{"Key":"team","Value":"a"}`)
+	require.Contains(t, updates[0], util.FirstSeenTagKey)
+}

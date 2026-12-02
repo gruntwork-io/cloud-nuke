@@ -3,8 +3,11 @@ package resources
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -12,6 +15,7 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/logging"
 	"github.com/gruntwork-io/cloud-nuke/resource"
+	"github.com/gruntwork-io/cloud-nuke/util"
 )
 
 // DriverBackedOption changes how a driver-backed resource type matches cloud-nuke's own code for it.
@@ -19,8 +23,13 @@ type DriverBackedOption func(*driverOptions)
 
 type driverOptions struct {
 	byName     bool
+	identProps []string
 	nameTag    string
+	nameOrTag  bool
 	nameProp   string
+	firstSeen  bool
+	// usedBy are the driver types whose resources, by referencing one, keep it from being listed.
+	usedBy     []string
 	global     bool
 	skipLocked bool
 	lift       bool
@@ -31,7 +40,44 @@ type driverOptions struct {
 }
 
 // fullData reports whether a list must ask for each resource's full data, which an option reads.
-func (o driverOptions) fullData() bool { return o.nameProp != "" || len(o.keep) > 0 }
+func (o driverOptions) fullData() bool {
+	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen
+}
+
+// IdentifyByProperty has the report show each resource by properties of it, joined by ":", as
+// cloud-nuke's own code reports a key pair by its KeyPairId. The delete still goes to the driver's ID.
+func IdentifyByProperty(paths ...string) DriverBackedOption {
+	return func(o *driverOptions) { o.identProps = paths }
+}
+
+// NameFromTagOrName has the config's names_regex match the value of the tag key, or the resource's
+// name when it has no such tag, as cloud-nuke's own code names a network firewall.
+func NameFromTagOrName(key string) DriverBackedOption {
+	return func(o *driverOptions) { o.nameTag, o.nameOrTag = key, true }
+}
+
+// SkipWhenMatches leaves out a resource whose property at path matches pattern, as cloud-nuke's own
+// code leaves out the roles AWS reserves.
+func SkipWhenMatches(path, pattern string) DriverBackedOption {
+	re := regexp.MustCompile(pattern)
+	return func(o *driverOptions) {
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
+			v, ok := r.Property(path).(string)
+			return !ok || !re.MatchString(v)
+		})
+	}
+}
+
+// SkipWhenReferencedBy leaves out a resource that a resource of driverType in the same region
+// references, as cloud-nuke's own code leaves out a firewall policy a firewall still uses.
+func SkipWhenReferencedBy(driverType string) DriverBackedOption {
+	return func(o *driverOptions) { o.usedBy = append(o.usedBy, driverType) }
+}
+
+// FirstSeenAge dates a resource the driver reports no creation time for by its first-seen tag,
+// stamping the tag through the driver on the run that first sees it, as cloud-nuke's own code does
+// for a type AWS does not date. With --exclude-first-seen, such a resource has no age.
+func FirstSeenAge() DriverBackedOption { return func(o *driverOptions) { o.firstSeen = true } }
 
 // NameFromProperty has the config's names_regex match a property of the resource, a dotted path in
 // the cloud's own description of it, as cloud-nuke's own code matches an ACM certificate's
@@ -109,8 +155,9 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 	var known clouddriver.IDs
 	return NewAwsResource(&resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
-		BatchSize:        r.MaxBatchSize(),
-		NoCreationTime:   noTime,
+		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
+		BatchSize:      min(r.MaxBatchSize(), 100),
+		NoCreationTime: noTime,
 		InitClient: WrapAwsInitClient(func(res *resource.Resource[*clouddriver.Client], cfg aws.Config) {
 			res.Scope.Region = cfg.Region
 			if o.global {
@@ -135,9 +182,17 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			if len(unread) > 0 {
 				return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", driverType, scope.Region, unread[0].Error)
 			}
+			used, err := o.referenced(ctx, d, scope.Region)
+			if err != nil {
+				return nil, err
+			}
 			var keep []*string
 			for _, one := range found {
 				ident := one.CloudID
+				if used[one.ID] {
+					logging.Debugf("Skipping %s: another resource still uses it", ident)
+					continue
+				}
 				if !one.Deletable && o.skipLocked && !(o.lift && one.Liftable) {
 					logging.Debugf("Skipping %s: %s", ident, one.NotDeletableReason)
 					continue
@@ -145,10 +200,21 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				if slices.ContainsFunc(o.keep, func(keep func(clouddriver.Resource) bool) bool { return !keep(one) }) {
 					continue
 				}
-				if o.byName {
+				switch {
+				case o.byName:
 					ident = one.Name
+				case len(o.identProps) > 0:
+					parts := make([]string, len(o.identProps))
+					for i, p := range o.identProps {
+						parts[i] = fmt.Sprint(one.Property(p))
+					}
+					ident = strings.Join(parts, ":")
 				}
-				if !cfg.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: one.CreatedAt, Tags: one.Tags}) {
+				at := one.CreatedAt
+				if at == nil && o.firstSeen {
+					at = firstSeen(ctx, d, one)
+				}
+				if !cfg.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: at, Tags: one.Tags}) {
 					continue
 				}
 				known.Put(ident, one)
@@ -165,7 +231,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 // code names such a type.
 func (o driverOptions) name(one clouddriver.Resource) string {
 	switch {
-	case o.nameTag != "":
+	case o.nameTag != "" && (!o.nameOrTag || one.Tags[o.nameTag] != ""):
 		return one.Tags[o.nameTag]
 	case o.nameProp != "":
 		v, _ := one.Property(o.nameProp).(string)
@@ -253,4 +319,57 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, typ, region s
 			logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
 		}
 	}
+}
+
+// referenced holds the driver ID of every resource a resource of a type o.usedBy names in region.
+func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
+	used := map[string]bool{}
+	for _, typ := range o.usedBy {
+		found, unread, err := d.List(ctx, typ, []string{region}, false)
+		if err == nil && len(unread) > 0 {
+			err = unread[0].Error
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it uses: %w", typ, region, err)
+		}
+		for _, r := range found {
+			for _, ref := range r.References {
+				used[ref.ID] = true
+			}
+		}
+	}
+	return used, nil
+}
+
+// firstSeen is when the run first saw one, by its first-seen tag, which it stamps through the driver
+// when the resource has none: the resource then counts as seen now, as cloud-nuke's own code counts
+// it. A resource the run may not stamp, or whose stamp fails, has no age.
+func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) *time.Time {
+	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
+		t, err := util.ParseTimestamp(aws.String(v))
+		if err != nil {
+			logging.Debugf("Reading the first-seen tag of %s: %v", one.CloudID, err)
+			return nil
+		}
+		return t
+	}
+	if exclude, err := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); err != nil || exclude {
+		return nil
+	}
+	now := time.Now().UTC()
+	stamp := util.FormatTimestamp(now)
+	// The tags keep the shape the cloud gives them: a list of Key and Value, or a map.
+	var tags any = []any{map[string]any{"Key": util.FirstSeenTagKey, "Value": stamp}}
+	switch cur := one.Property("Tags").(type) {
+	case []any:
+		tags = append(cur, map[string]any{"Key": util.FirstSeenTagKey, "Value": stamp})
+	case map[string]any:
+		cur[util.FirstSeenTagKey] = stamp
+		tags = cur
+	}
+	if err := d.Update(ctx, one.ID, map[string]any{"Tags": tags}); err != nil {
+		logging.Debugf("Stamping the first-seen tag on %s: %v", one.CloudID, err)
+		return nil
+	}
+	return &now
 }

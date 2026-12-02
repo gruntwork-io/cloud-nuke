@@ -19,7 +19,16 @@ const (
 	fixtureEnv = "CLOUDDRIVERTEST_RESOURCES"
 	// deletedEnv names a file the stand-in appends each ID it deletes to, one per line.
 	deletedEnv = "CLOUDDRIVERTEST_DELETED"
+	// updatedEnv names a file the stand-in appends each update to, as the ID, a space and the patch.
+	updatedEnv = "CLOUDDRIVERTEST_UPDATED"
 )
+
+// Updated returns each update the stand-in took so far in the test, as the ID, a space and the patch.
+func Updated(t *testing.T) []string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(updatedEnv))
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
 
 // Deleted returns the IDs the stand-in deleted so far in the test, in the order it deleted them.
 func Deleted(t *testing.T) []string {
@@ -62,6 +71,7 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	}
 	t.Setenv(fixtureEnv, string(raw))
 	t.Setenv(deletedEnv, filepath.Join(t.TempDir(), "deleted"))
+	t.Setenv(updatedEnv, filepath.Join(t.TempDir(), "updated"))
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
 
@@ -168,6 +178,17 @@ func serve(resources []clouddriver.Resource) {
 				}
 			}
 			answer(map[string]any{"results": results})
+		case "update":
+			var p struct {
+				ID    string          `json:"id"`
+				Patch json.RawMessage `json:"patch"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if f, err := os.OpenFile(os.Getenv(updatedEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(p.ID + " " + string(p.Patch) + "\n")
+				_ = f.Close()
+			}
+			answer(map[string]any{"status": "updated"})
 		default:
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unknown method " + req.Method}})
 		}
