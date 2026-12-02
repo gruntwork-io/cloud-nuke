@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 )
@@ -30,8 +31,9 @@ func ServeIfAsked() {
 
 // Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. A list
 // answers the resources of its type in the scopes it names. A delete fails every ID unless it allows
-// cascades, which cloud-nuke always does, and fails a resource that is not deletable with
-// notDeletable, as the driver does. It also fails an ID it does not hold, where the driver would
+// cascades, which cloud-nuke always does, fails one whose expect differs from the resource's uid or
+// creation time with conflict, and fails a resource that is not deletable with notDeletable, as the
+// driver does. It also fails an ID it does not hold, where the driver would
 // answer alreadyGone, so a test sees the client send only IDs it listed. The end of a resource's ID
 // picks other answers:
 //
@@ -98,25 +100,36 @@ func serve(resources []clouddriver.Resource) {
 			answer(map[string]any{"count": n, "scopes": scopes})
 		case "delete":
 			var p struct {
-				IDs          []string `json:"ids"`
-				AllowCascade bool     `json:"allowCascade"`
+				IDs []struct {
+					ID     string `json:"id"`
+					Expect struct {
+						UID       string `json:"uid"`
+						CreatedAt string `json:"createdAt"`
+					} `json:"expect"`
+				} `json:"ids"`
+				AllowCascade bool `json:"allowCascade"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
-			locked, held := map[string]bool{}, map[string]bool{}
+			byID := map[string]clouddriver.Resource{}
 			for _, r := range resources {
-				locked[r.ID], held[r.ID] = !r.Deletable, true
+				byID[r.ID] = r
 			}
 			fail := func(id, kind, message string) map[string]any {
 				return map[string]any{"id": id, "status": "error", "error": map[string]any{"kind": kind, "message": message}}
 			}
 			var results []any
-			for _, id := range p.IDs {
+			for _, item := range p.IDs {
+				id := item.ID
+				r, held := byID[id]
 				switch {
 				case !p.AllowCascade:
 					results = append(results, fail(id, "cascadeNotAllowed", "deleting "+id+" takes its children"))
-				case !held[id]:
+				case !held:
 					results = append(results, fail(id, "invalidParams", "the stand-in holds no resource "+id))
-				case locked[id]:
+				case item.Expect.UID != "" && item.Expect.UID != r.UID,
+					item.Expect.CreatedAt != "" && (r.CreatedAt == nil || item.Expect.CreatedAt != r.CreatedAt.UTC().Format(time.RFC3339)):
+					results = append(results, fail(id, "conflict", id+" is another resource than the one expected"))
+				case !r.Deletable:
 					results = append(results, fail(id, "notDeletable", id+" cannot be deleted"))
 				case strings.HasSuffix(id, "/refused"):
 					results = append(results, fail(id, "dependencyViolation", "something still uses "+id))

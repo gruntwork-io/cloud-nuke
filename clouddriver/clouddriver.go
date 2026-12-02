@@ -31,12 +31,15 @@ func EnvVar(cloud string) string { return "CLOUD_NUKE_DRIVER_" + strings.ToUpper
 // Path is the driver binary for cloud, such as "aws", or "" when cloud-nuke should use its own code.
 func Path(cloud string) string { return os.Getenv(EnvVar(cloud)) }
 
-// Resource is one resource a list returned, with the common fields every driver reports.
+// Resource is one resource a list returned, with the common fields every driver reports. ID is the
+// driver's own, which only the driver reads; CloudID is the cloud's, as AWS names the resource.
 type Resource struct {
 	ID                 string            `json:"id"`
+	CloudID            string            `json:"cloudId"`
 	Type               string            `json:"type"`
 	Scope              string            `json:"scope"`
 	Name               string            `json:"name"`
+	UID                string            `json:"uid"`
 	CreatedAt          *time.Time        `json:"createdAt"`
 	Tags               map[string]string `json:"tags"`
 	Deletable          bool              `json:"deletable"`
@@ -318,9 +321,21 @@ func (d *Client) List(ctx context.Context, typ string, scopes any) ([]Resource, 
 	return found, unread, nil
 }
 
-// Delete deletes ids, taking along what each delete cascades to, as cloud-nuke means to remove
-// everything it selected.
-func (d *Client) Delete(ctx context.Context, ids []string) ([]DeleteResult, error) {
+// Delete deletes each listed resource, taking along what its delete cascades to, as cloud-nuke means
+// to remove everything it selected. It sends the uid and creation time the list read, so the driver
+// refuses, as a conflict, a resource that was replaced by another of the same name since.
+func (d *Client) Delete(ctx context.Context, listed []Resource) ([]DeleteResult, error) {
+	ids := make([]any, len(listed))
+	for i, r := range listed {
+		expect := map[string]any{}
+		if r.UID != "" {
+			expect["uid"] = r.UID
+		}
+		if r.CreatedAt != nil {
+			expect["createdAt"] = r.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		ids[i] = map[string]any{"id": r.ID, "expect": expect}
+	}
 	var result struct {
 		Results []DeleteResult `json:"results"`
 	}

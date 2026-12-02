@@ -3,7 +3,6 @@ package resources
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -93,7 +92,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			}
 			var keep []*string
 			for _, one := range found {
-				ident := awsIdentifier(one.ID)
+				ident := one.CloudID
 				if !one.Deletable && o.skipLocked {
 					logging.Debugf("Skipping %s: %s", ident, one.NotDeletableReason)
 					continue
@@ -104,7 +103,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				if !cfg.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: one.CreatedAt, Tags: one.Tags}) {
 					continue
 				}
-				known.Put(ident, one.ID)
+				known.Put(ident, one)
 				keep = append(keep, aws.String(ident))
 			}
 			return keep, nil
@@ -123,18 +122,8 @@ func (o driverOptions) name(one clouddriver.Resource) string {
 	case one.Name != "":
 		return one.Name
 	default:
-		return awsIdentifier(one.ID)
+		return one.CloudID
 	}
-}
-
-// awsIdentifier is the AWS identifier in a driver ID, aws/<type>/<scope>/<identifier>, such as a
-// parameter group's name.
-func awsIdentifier(id string) string {
-	parts := strings.SplitN(id, "/", 4)
-	if len(parts) < 4 {
-		return id
-	}
-	return parts[3]
 }
 
 var (

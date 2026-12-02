@@ -8,25 +8,25 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/resource"
 )
 
-// IDs maps the identifiers a run reports, the ones cloud-nuke's own code would, to the driver's IDs
-// for the same resources. A driver-backed resource type fills it as it lists, and reads it back to
+// IDs maps the identifiers a run reports, the ones cloud-nuke's own code would, to the resources the
+// driver listed under them. A driver-backed resource type fills it as it lists, and reads it back to
 // delete. It is safe for concurrent use.
 type IDs struct {
 	mu sync.Mutex
-	m  map[string]string
+	m  map[string]Resource
 }
 
-// Put records that the run reports the resource with the driver's ID id as ident.
-func (ids *IDs) Put(ident, id string) {
+// Put records that the run reports the listed resource r as ident.
+func (ids *IDs) Put(ident string, r Resource) {
 	ids.mu.Lock()
 	defer ids.mu.Unlock()
 	if ids.m == nil {
-		ids.m = map[string]string{}
+		ids.m = map[string]Resource{}
 	}
-	ids.m[ident] = id
+	ids.m[ident] = r
 }
 
-func (ids *IDs) get(ident string) string {
+func (ids *IDs) get(ident string) Resource {
 	ids.mu.Lock()
 	defer ids.mu.Unlock()
 	return ids.m[ident]
@@ -37,11 +37,13 @@ func (ids *IDs) get(ident string) string {
 // cloud keeps restorable for a while, counts as deleted.
 func (ids *IDs) Nuker() resource.NukerFunc[*Client] {
 	return resource.BulkResultDeleter(func(ctx context.Context, c *Client, idents []string) []resource.NukeResult {
+		listed := make([]Resource, len(idents))
 		driverIDs := make([]string, len(idents))
 		for i, ident := range idents {
-			driverIDs[i] = ids.get(ident)
+			listed[i] = ids.get(ident)
+			driverIDs[i] = listed[i].ID
 		}
-		outcomes, err := c.Delete(ctx, driverIDs)
+		outcomes, err := c.Delete(ctx, listed)
 		byID := map[string]DeleteResult{}
 		for _, o := range outcomes {
 			byID[o.ID] = o

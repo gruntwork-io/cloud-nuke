@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,12 @@ var stands int
 
 func driverBacked(t *testing.T, resources []clouddriver.Resource, r AwsResource, driverType string, opts ...DriverBackedOption) AwsResource {
 	t.Helper()
+	// The driver's AWS IDs end in the cloud's own identifier, which it reports as cloudId.
+	for i := range resources {
+		if resources[i].CloudID == "" {
+			resources[i].CloudID = strings.SplitN(resources[i].ID, "/", 4)[3]
+		}
+	}
 	clouddrivertest.Use(t, "aws", resources)
 	// cloud-nuke starts one driver per account, so each stand-in gets an account of its own.
 	stands++
@@ -219,4 +226,33 @@ func TestWithoutADriverATypeRunsCloudNukesOwnCode(t *testing.T) {
 	t.Setenv("CLOUD_NUKE_DRIVER_AWS", "")
 	own := NewRdsParameterGroup()
 	require.Same(t, own, DriverBacked(own, "AWS::RDS::DBParameterGroup"))
+}
+
+// A delete carries the uid and creation time its list read, so the driver refuses a resource that
+// was replaced by another of the same name since, rather than delete what the run never selected.
+func TestADeleteExpectsTheResourceItsListRead(t *testing.T) {
+	const typ = "AWS::IAM::Role"
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	listed := clouddriver.Resource{ID: "aws/" + typ + "/global/app", CloudID: "app", Type: typ, Scope: "global", Name: "app", UID: "AROA1", CreatedAt: &at, Deletable: true}
+	clouddrivertest.Use(t, "aws", []clouddriver.Resource{listed})
+	stands++
+	d, err := clouddriver.Open(context.Background(), clouddriver.Path("aws"), fmt.Sprintf("%012d", stands))
+	require.NoError(t, err)
+
+	replaced := listed
+	replaced.UID = "AROA0"
+	results, err := d.Delete(context.Background(), []clouddriver.Resource{replaced})
+	require.NoError(t, err)
+	require.Equal(t, "conflict", results[0].Error.Kind, "a role recreated under the same name since the list")
+
+	older := listed
+	earlier := at.Add(-time.Hour)
+	older.CreatedAt = &earlier
+	results, err = d.Delete(context.Background(), []clouddriver.Resource{older})
+	require.NoError(t, err)
+	require.Equal(t, "conflict", results[0].Error.Kind, "a role created at another time than the list read")
+
+	results, err = d.Delete(context.Background(), []clouddriver.Resource{listed})
+	require.NoError(t, err)
+	require.Equal(t, "deleted", results[0].Status)
 }

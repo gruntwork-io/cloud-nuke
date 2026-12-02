@@ -56,6 +56,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A config recorder that only Control Tower or another AWS service may delete is left out, where cloud-nuke's own code lists it and its delete warns.
 - An ElastiCache parameter group still in use warns, as an RDS one does, where cloud-nuke's own code fails its delete.
 - A region where Cloud Control does not offer the type is read as empty, where cloud-nuke's own code may still find its resources there.
+- An EventBridge archive is listed and deleted. cloud-nuke's own code skips every archive, since AWS refuses to read an archive's tags.
+- A delete carries the uid and creation time its list read, so a resource replaced by another of the same name since the list is left alone and its delete fails.
 
 ## Formatting
 
