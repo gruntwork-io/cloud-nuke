@@ -460,43 +460,61 @@ func (o driverOptions) nuker(known *clouddriver.IDs) resource.NukerFunc[*clouddr
 		for _, ident := range identifiers {
 			targets[known.Listed(aws.ToString(ident)).ID] = true
 		}
-		for _, dep := range o.also {
-			deleteReferencing(ctx, d, dep, scope.Region, targets)
-		}
+		deleteReferencing(ctx, d, o.also, scope.Region, targets)
 		return nuke(ctx, d, scope, resourceType, identifiers)
 	}
 }
 
-// deleteReferencing deletes every resource of typ in region that references one of targets, logging
-// what it could not.
-func deleteReferencing(ctx context.Context, d *clouddriver.Client, typ, region string, targets map[string]bool) {
-	found, unread, err := d.List(ctx, typ, []string{region}, false)
-	if err == nil && len(unread) > 0 {
-		err = unread[0].Error
-	}
-	if err != nil {
-		logging.Warnf("Could not list %s in %s to delete what references the resources being deleted: %v", typ, region, err)
-		return
-	}
-	var refs []clouddriver.Resource
-	for _, r := range found {
-		if slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool { return targets[ref.ID] }) {
-			refs = append(refs, r)
+// deleteReferencing deletes, type by type in the order types gives, every resource of those types in
+// region that references one of targets, or references one of another type that does, as a network
+// interface in a subnet of a VPC being deleted; a resource that only references one of its own type,
+// as a security group in another VPC whose rule names a group being deleted, is left. It logs what it
+// cannot list or delete rather than fail, so the delete that needs them fails with AWS's own reason.
+func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []string, region string, targets map[string]bool) {
+	found := map[string][]clouddriver.Resource{}
+	for _, typ := range types {
+		listed, unread, err := d.List(ctx, typ, []string{region}, false)
+		if err == nil && len(unread) > 0 {
+			err = unread[0].Error
 		}
-	}
-	if len(refs) == 0 {
-		return
-	}
-	// The driver refuses a delete of more than 100 IDs whole.
-	for batch := range slices.Chunk(refs, 100) {
-		results, err := d.Delete(ctx, batch, false)
 		if err != nil {
-			logging.Warnf("Could not delete the %s that reference the resources being deleted: %v", typ, err)
+			logging.Warnf("Could not list %s in %s to delete what references the resources being deleted: %v", typ, region, err)
 			continue
 		}
-		for _, res := range results {
-			if res.Error != nil {
-				logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
+		found[typ] = listed
+	}
+	refers := func(r clouddriver.Resource, to map[string]bool) bool {
+		return slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool { return to[ref.ID] })
+	}
+	// direct holds what references a target, by type.
+	direct := map[string]map[string]bool{}
+	for typ, listed := range found {
+		direct[typ] = map[string]bool{}
+		for _, r := range listed {
+			if refers(r, targets) {
+				direct[typ][r.ID] = true
+			}
+		}
+	}
+	for _, typ := range types {
+		var refs []clouddriver.Resource
+		for _, r := range found[typ] {
+			through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, direct[other]) })
+			if direct[typ][r.ID] || through {
+				refs = append(refs, r)
+			}
+		}
+		// The driver refuses a delete of more than 100 IDs whole.
+		for batch := range slices.Chunk(refs, 100) {
+			results, err := d.Delete(ctx, batch, false)
+			if err != nil {
+				logging.Warnf("Could not delete the %s that reference the resources being deleted: %v", typ, err)
+				continue
+			}
+			for _, res := range results {
+				if res.Error != nil {
+					logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
+				}
 			}
 		}
 	}

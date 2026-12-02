@@ -547,3 +547,28 @@ func TestNameFromPropertyWithoutMatchesTheURLWithNoScheme(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"arn:aws:iam::1:oidc-provider/oidc.example.com"}, ids)
 }
+
+// AlsoDelete takes, before a VPC, what references it and what references one of those of another
+// type, as an interface in its subnet, in the order the option gives; a security group in another VPC
+// whose rule names a group being deleted is left.
+func TestAlsoDeleteReachesThroughAnotherTypeButNotItsOwn(t *testing.T) {
+	const vpc, subnet, eni, sg = "AWS::EC2::VPC", "AWS::EC2::Subnet", "AWS::EC2::NetworkInterface", "AWS::EC2::SecurityGroup"
+	v, other := "aws/"+vpc+"/us-east-1/vpc-1", "aws/"+vpc+"/us-east-1/vpc-2"
+	sn, inSG := "aws/"+subnet+"/us-east-1/subnet-1", "aws/"+sg+"/us-east-1/sg-1"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: v, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "doomed"}, Deletable: true},
+		{ID: other, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "kept"}, Deletable: true},
+		{ID: sn, Type: subnet, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
+		{ID: "aws/" + eni + "/us-east-1/eni-1", Type: eni, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: sn, Property: "SubnetId"}}},
+		{ID: inSG, Type: sg, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
+		{ID: "aws/" + sg + "/us-east-1/sg-2", Type: sg, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "VpcId"}, {ID: inSG, Property: "SecurityGroupIngress.SourceSecurityGroupId"}}},
+	}, NewEC2VPC(), vpc, NameFromTag("Name"), AlsoDelete(eni), AlsoDelete(sg), AlsoDelete(subnet))
+	cfg := config.Config{VPC: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"vpc-1"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{"aws/" + eni + "/us-east-1/eni-1", inSG, sn, v}, clouddrivertest.Deleted(t))
+}
