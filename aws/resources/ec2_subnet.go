@@ -71,8 +71,8 @@ func listEC2Subnets(ctx context.Context, client EC2SubnetAPI, scope resource.Sco
 			// first-seen tag, stamping it here on first scan.
 			firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, subnet.SubnetId, util.ConvertTypesTagsToMap(subnet.Tags))
 			if err != nil {
-				logging.Error("unable to retrieve first seen tag")
-				return nil, err
+				logging.Errorf("Unable to retrieve first seen tag for subnet %s: %v", aws.ToString(subnet.SubnetId), err)
+				continue
 			}
 
 			if shouldIncludeEC2Subnet(subnet, firstSeenTime, cfg) {

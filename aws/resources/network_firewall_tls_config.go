@@ -64,7 +64,7 @@ func listNetworkFirewallTLSConfigs(ctx context.Context, client NetworkFirewallTL
 			firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, tlsConfig.Arn, tags)
 			if err != nil {
 				logging.Debugf("[Failed] Unable to get first seen time for %s: %s", aws.ToString(tlsConfig.Name), err)
-				return nil, err
+				continue
 			}
 
 			// Use Name tag if available, otherwise use the configuration name

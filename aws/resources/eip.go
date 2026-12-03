@@ -48,7 +48,7 @@ func listEIPAddresses(ctx context.Context, client EIPAddressesAPI, scope resourc
 		firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, address.AllocationId, util.ConvertTypesTagsToMap(address.Tags))
 		if err != nil {
 			logging.Errorf("Unable to retrieve tags for EIP %s: %v", aws.ToString(address.AllocationId), err)
-			return nil, err
+			continue
 		}
 
 		// If Name is unset, GetEC2ResourceNameTagValue returns nil
