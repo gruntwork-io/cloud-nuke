@@ -524,6 +524,14 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			return to[ref.ID] && (via[r.Type] == nil || slices.Contains(via[r.Type], ref.Property))
 		})
 	}
+	// owned says whether r belongs to a target, naming it by a property via leaves out, as a group's
+	// own rule names it by GroupId even when the rule's source is the group itself. It goes with the
+	// target, so a delete that fails leaves it in place.
+	owned := func(r clouddriver.Resource) bool {
+		return via[r.Type] != nil && slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool {
+			return targets[ref.ID] && !slices.Contains(via[r.Type], ref.Property)
+		})
+	}
 	// direct holds what references a target, by type; namedBy holds the types of those that name each
 	// other resource.
 	direct := map[string]map[string]bool{}
@@ -531,7 +539,7 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 	for typ, listed := range found {
 		direct[typ] = map[string]bool{}
 		for _, r := range listed {
-			if refers(r, targets) {
+			if refers(r, targets) && !owned(r) {
 				direct[typ][r.ID] = true
 				for _, ref := range r.References {
 					namedBy[ref.ID] = append(namedBy[ref.ID], typ)

@@ -51,6 +51,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 
 - A type whose tags cloud-nuke's own code never reads, such as an SES configuration set, honors its tags, including `cloud-nuke-excluded`.
 - A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
+- A delete that something still depends on, such as a security group an interface outside the run uses, may take about 15 minutes to warn, while Cloud Control retries it, where cloud-nuke's own code warns at once.
 - A resource already gone counts as deleted rather than a warning.
 - A region the driver cannot read fails the type rather than skipping the resources it cannot read.
 - A resource whose first-seen tag the driver cannot stamp, or whose tag does not parse, is left out with a warning, where cloud-nuke's own code fails the type's list.

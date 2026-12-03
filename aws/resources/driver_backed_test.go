@@ -635,11 +635,13 @@ func TestAResourceTheDriverCouldNotReadIsLeftOut(t *testing.T) {
 func TestAlsoDeleteNamedByLeavesTheGroupsOwnRules(t *testing.T) {
 	const sg, ingress = "AWS::EC2::SecurityGroup", "AWS::EC2::SecurityGroupIngress"
 	a, b := "aws/"+sg+"/us-east-1/sg-a", "aws/"+sg+"/us-east-1/sg-b"
-	own, other := "aws/"+ingress+"/us-east-1/sgr-own", "aws/"+ingress+"/us-east-1/sgr-other"
+	own, self, other := "aws/"+ingress+"/us-east-1/sgr-own", "aws/"+ingress+"/us-east-1/sgr-self", "aws/"+ingress+"/us-east-1/sgr-other"
 	r := driverBacked(t, []clouddriver.Resource{
 		{ID: a, Type: sg, Scope: "us-east-1", Name: "doomed", Deletable: true},
 		{ID: b, Type: sg, Scope: "us-east-1", Name: "kept", Deletable: true},
 		{ID: own, Type: ingress, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: a, Property: "GroupId"}}},
+		// A rule of the group that names the group itself as its source is the group's own too.
+		{ID: self, Type: ingress, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: a, Property: "GroupId"}, {ID: a, Property: "SourceSecurityGroupId"}}},
 		{ID: other, Type: ingress, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: b, Property: "GroupId"}, {ID: a, Property: "SourceSecurityGroupId"}}},
 	}, NewSecurityGroup(), sg, AlsoDeleteNamedBy(ingress, "SourceSecurityGroupId"))
 	cfg := config.Config{SecurityGroup: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}}
