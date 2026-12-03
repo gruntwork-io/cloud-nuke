@@ -578,7 +578,7 @@ func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, re
 		}
 		for _, r := range found {
 			if r.ReadError != nil {
-				return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it uses: %v", typ, r.NativeID, r.ReadError)
+				return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it uses: %w", typ, r.NativeID, r.ReadError)
 			}
 			for _, ref := range r.References {
 				used[ref.ID] = true
@@ -594,7 +594,8 @@ func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, re
 // own code reads none. A tag that will not parse, or a stamp that fails, is an error, so the run never
 // takes a resource it cannot age for a new one.
 func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) (at *time.Time, stamped bool, err error) {
-	if exclude, err := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); err != nil || exclude {
+	// A run that never set --exclude-first-seen, as a test may not, stamps as one that did not ask.
+	if exclude, _ := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); exclude {
 		return nil, false, nil
 	}
 	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
@@ -699,7 +700,7 @@ func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region 
 		}
 		for _, r := range found {
 			if r.ReadError != nil {
-				return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it names: %v", n.driverType, r.NativeID, r.ReadError)
+				return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it names: %w", n.driverType, r.NativeID, r.ReadError)
 			}
 			// A resource whose condition the driver did not report may meet it, so what it names is kept.
 			if c := r.Property(n.condPath); c == nil || fmt.Sprint(c) == n.condValue {
