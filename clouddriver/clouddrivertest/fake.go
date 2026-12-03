@@ -21,7 +21,23 @@ const (
 	deletedEnv = "CLOUDDRIVERTEST_DELETED"
 	// updatedEnv names a file the stand-in appends each update to, as the ID, a space and the patch.
 	updatedEnv = "CLOUDDRIVERTEST_UPDATED"
+	// callsEnv names a file the stand-in appends each delete call to, as the IDs it asked for, one call
+	// per line.
+	callsEnv = "CLOUDDRIVERTEST_DELETE_CALLS"
 )
+
+// DeleteCalls returns the IDs each delete call asked for so far in the test, one call each, in order.
+func DeleteCalls(t *testing.T) [][]string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(callsEnv))
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line != "" {
+			calls = append(calls, strings.Fields(line))
+		}
+	}
+	return calls
+}
 
 // Updated returns each update the stand-in took so far in the test, as the ID, a space and the patch.
 func Updated(t *testing.T) []string {
@@ -72,6 +88,7 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	t.Setenv(fixtureEnv, string(raw))
 	t.Setenv(deletedEnv, filepath.Join(t.TempDir(), "deleted"))
 	t.Setenv(updatedEnv, filepath.Join(t.TempDir(), "updated"))
+	t.Setenv(callsEnv, filepath.Join(t.TempDir(), "calls"))
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
 
@@ -146,6 +163,7 @@ func serve(resources []clouddriver.Resource) {
 				return map[string]any{"id": id, "status": "error", "error": map[string]any{"kind": kind, "message": message}}
 			}
 			var results []any
+			var asked []string
 			for _, raw := range p.IDs {
 				// An entry is a bare id, or an id with what the tool expects of it.
 				var item struct {
@@ -156,6 +174,7 @@ func serve(resources []clouddriver.Resource) {
 					_ = json.Unmarshal(raw, &item)
 				}
 				id := item.ID
+				asked = append(asked, id)
 				r, held := byID[id]
 				expect, empty := expectIn(item.Expect)
 				switch {
@@ -186,6 +205,10 @@ func serve(resources []clouddriver.Resource) {
 					}
 				}
 			}
+			if f, err := os.OpenFile(os.Getenv(callsEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(strings.Join(asked, " ") + "\n")
+				_ = f.Close()
+			}
 			answer(map[string]any{"results": results})
 		case "update":
 			var p struct {
@@ -199,6 +222,10 @@ func serve(resources []clouddriver.Resource) {
 				if r.ID == p.ID {
 					current = r
 				}
+			}
+			if strings.HasSuffix(p.ID, "/unstampable") {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "not allowed to tag " + p.ID, "data": map[string]any{"kind": "accessDenied"}}})
+				continue
 			}
 			if expect, empty := expectIn(p.Expect); empty || !expect.matches(current) {
 				kind := map[bool]string{true: "invalidParams", false: "expectMismatch"}[empty]

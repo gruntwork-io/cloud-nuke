@@ -354,10 +354,10 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 	}
 	var unread []Scope
 	for _, sc := range result.Scopes {
-		switch sc.Status {
-		case "unknown":
+		switch {
+		case unreadStatus(sc.Status):
 			unread = append(unread, sc)
-		case "disabled":
+		case sc.Status == "disabled":
 			// The driver lists nothing in a disabled scope. One where the cloud does not offer the type
 			// holds nothing; any other, such as a region where Cloud Control does not serve the type,
 			// may hold resources the run cannot see, so a person is told.
@@ -420,3 +420,7 @@ func expectOf(r Resource) map[string]any {
 	}
 	return expect
 }
+
+// unreadStatus says whether a list's scope status means the scope was not read: unknown, or a status
+// this client does not know, which the protocol says to read as unknown.
+func unreadStatus(status string) bool { return status != "ok" && status != "disabled" }

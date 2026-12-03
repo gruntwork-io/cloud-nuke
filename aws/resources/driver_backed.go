@@ -53,6 +53,9 @@ type driverOptions struct {
 	lift       bool
 	// also are the driver types whose resources that reference one being deleted go first.
 	also []string
+	// alsoVia names, for a type o.also lists, the properties by which one of its resources must name
+	// a resource being deleted to be deleted first; any reference counts for a type it leaves out.
+	alsoVia map[string][]string
 	// keep holds each rule a resource's properties must meet to be listed.
 	keep []func(clouddriver.Resource) bool
 }
@@ -236,6 +239,19 @@ func AlsoDelete(driverType string) DriverBackedOption {
 	return func(o *driverOptions) { o.also = append(o.also, driverType) }
 }
 
+// AlsoDeleteNamedBy is AlsoDelete for the resources of driverType that name one being deleted by one
+// of properties only, as cloud-nuke's own code revokes the rules of other security groups that name a
+// group it deletes, by SourceSecurityGroupId, and leaves that group's own rules, which its GroupId names.
+func AlsoDeleteNamedBy(driverType string, properties ...string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.also = append(o.also, driverType)
+		if o.alsoVia == nil {
+			o.alsoVia = map[string][]string{}
+		}
+		o.alsoVia[driverType] = properties
+	}
+}
+
 // LiftProtections has the delete turn off the protections the driver can lift first, as cloud-nuke's
 // own code turns off an RDS cluster's deletion protection. A resource whose protection the driver
 // cannot lift is listed, and its delete fails.
@@ -388,7 +404,13 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				}
 				if at == nil && o.firstSeen {
 					var stamped bool
-					at, stamped = firstSeen(ctx, d, one)
+					var err error
+					at, stamped, err = firstSeen(ctx, d, one)
+					if err != nil {
+						// cloud-nuke's own code fails the list here; the run leaves this one out instead.
+						logging.Warnf("Skipping %s: %v", ident, err)
+						continue
+					}
 					if stamped && o.laterSight {
 						logging.Debugf("Skipping %s: first seen this run", ident)
 						continue
@@ -402,7 +424,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			}
 			return keep, nil
 		},
-		Nuker: o.nuker(&known),
+		Nuker: o.nuker(&known, driverType),
 	})
 }
 
@@ -456,8 +478,9 @@ func accountOf(ctx context.Context, cfg aws.Config) (string, error) {
 
 // nuker deletes what the run selected through the driver, after the resources of each type o.also
 // names that reference them.
-func (o driverOptions) nuker(known *clouddriver.IDs) resource.NukerFunc[*clouddriver.Client] {
-	nuke := known.Nuker(o.lift)
+func (o driverOptions) nuker(known *clouddriver.IDs, driverType string) resource.NukerFunc[*clouddriver.Client] {
+	// The type's own resources go first, then those of each type AlsoList names, in its order.
+	nuke := known.Nuker(o.lift, append([]string{driverType}, o.alsoList...)...)
 	if len(o.also) == 0 {
 		return nuke
 	}
@@ -466,7 +489,7 @@ func (o driverOptions) nuker(known *clouddriver.IDs) resource.NukerFunc[*clouddr
 		for _, ident := range identifiers {
 			targets[known.Listed(aws.ToString(ident)).ID] = true
 		}
-		deleteReferencing(ctx, d, o.also, scope.Region, targets)
+		deleteReferencing(ctx, d, o.also, o.alsoVia, scope.Region, targets)
 		return nuke(ctx, d, scope, resourceType, identifiers)
 	}
 }
@@ -477,7 +500,7 @@ func (o driverOptions) nuker(known *clouddriver.IDs) resource.NukerFunc[*clouddr
 // gateway a deleted VPC's gateway attachment names. A resource that only references one of its own
 // type, as a security group in another VPC whose rule names a group being deleted, is left. It logs what it
 // cannot list or delete rather than fail, so the delete that needs them fails with AWS's own reason.
-func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []string, region string, targets map[string]bool) {
+func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []string, via map[string][]string, region string, targets map[string]bool) {
 	found := map[string][]clouddriver.Resource{}
 	for _, typ := range types {
 		listed, unread, err := d.List(ctx, typ, []string{region}, false)
@@ -490,8 +513,11 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 		}
 		found[typ] = listed
 	}
+	// refers says whether r names one of to, by the properties via allows for r's type.
 	refers := func(r clouddriver.Resource, to map[string]bool) bool {
-		return slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool { return to[ref.ID] })
+		return slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool {
+			return to[ref.ID] && (via[r.Type] == nil || slices.Contains(via[r.Type], ref.Property))
+		})
 	}
 	// direct holds what references a target, by type; namedBy holds the types of those that name each
 	// other resource.
@@ -551,6 +577,9 @@ func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, re
 			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it uses: %w", typ, region, err)
 		}
 		for _, r := range found {
+			if r.ReadError != nil {
+				return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it uses: %v", typ, r.NativeID, r.ReadError)
+			}
 			for _, ref := range r.References {
 				used[ref.ID] = true
 			}
@@ -562,18 +591,18 @@ func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, re
 // firstSeen is when the run first saw one, by its first-seen tag, which it stamps through the driver
 // when the resource has none: the resource then counts as seen now, as cloud-nuke's own code counts
 // it, and stamped says so. A run with --exclude-first-seen reads no age from the tag, as cloud-nuke's
-// own code reads none. A resource the run may not stamp, or whose stamp fails, has no age.
-func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) (at *time.Time, stamped bool) {
+// own code reads none. A tag that will not parse, or a stamp that fails, is an error, so the run never
+// takes a resource it cannot age for a new one.
+func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) (at *time.Time, stamped bool, err error) {
 	if exclude, err := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); err != nil || exclude {
-		return nil, false
+		return nil, false, nil
 	}
 	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
 		t, err := util.ParseTimestamp(aws.String(v))
 		if err != nil {
-			logging.Debugf("Reading the first-seen tag of %s: %v", one.NativeID, err)
-			return nil, false
+			return nil, false, fmt.Errorf("its first-seen tag %q does not parse: %w", v, err)
 		}
-		return t, false
+		return t, false, nil
 	}
 	now := time.Now().UTC()
 	stamp := util.FormatTimestamp(now)
@@ -587,10 +616,9 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 		tags = cur
 	}
 	if err := d.Update(ctx, one, map[string]any{"Tags": tags}); err != nil {
-		logging.Debugf("Stamping the first-seen tag on %s: %v", one.NativeID, err)
-		return nil, false
+		return nil, false, fmt.Errorf("the cloud driver could not stamp its first-seen tag: %w", err)
 	}
-	return &now, true
+	return &now, true, nil
 }
 
 // defaultVPCsIn holds the driver ID of each default VPC in region.
@@ -670,6 +698,9 @@ func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region 
 			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it names: %w", n.driverType, region, err)
 		}
 		for _, r := range found {
+			if r.ReadError != nil {
+				return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it names: %v", n.driverType, r.NativeID, r.ReadError)
+			}
 			// A resource whose condition the driver did not report may meet it, so what it names is kept.
 			if c := r.Property(n.condPath); c == nil || fmt.Sprint(c) == n.condValue {
 				if v, ok := r.Property(n.path).(string); ok {

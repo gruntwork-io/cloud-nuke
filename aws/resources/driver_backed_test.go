@@ -612,3 +612,66 @@ func TestAResourceTheDriverCouldNotReadIsLeftOut(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"readable"}, ids)
 }
+
+// AlsoDeleteNamedBy takes only the rules of other groups that name the group being deleted, by the
+// property given, and leaves the group's own rules, so a group whose delete fails keeps them.
+func TestAlsoDeleteNamedByLeavesTheGroupsOwnRules(t *testing.T) {
+	const sg, ingress = "AWS::EC2::SecurityGroup", "AWS::EC2::SecurityGroupIngress"
+	a, b := "aws/"+sg+"/us-east-1/sg-a", "aws/"+sg+"/us-east-1/sg-b"
+	own, other := "aws/"+ingress+"/us-east-1/sgr-own", "aws/"+ingress+"/us-east-1/sgr-other"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: a, Type: sg, Scope: "us-east-1", Name: "doomed", Deletable: true},
+		{ID: b, Type: sg, Scope: "us-east-1", Name: "kept", Deletable: true},
+		{ID: own, Type: ingress, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: a, Property: "GroupId"}}},
+		{ID: other, Type: ingress, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: b, Property: "GroupId"}, {ID: a, Property: "SourceSecurityGroupId"}}},
+	}, NewSecurityGroup(), sg, AlsoDeleteNamedBy(ingress, "SourceSecurityGroupId"))
+	cfg := config.Config{SecurityGroup: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	_, err = r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Equal(t, []string{other, a}, clouddrivertest.Deleted(t))
+}
+
+// A resource whose first-seen tag the driver cannot stamp, or whose tag does not parse, is left out,
+// so an ECS cluster is never taken for an old one, nor deleted at first sight, when its age is unknown.
+func TestAResourceTheRunCannotAgeIsLeftOut(t *testing.T) {
+	const typ = "AWS::ECS::Cluster"
+	seen := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/old", Type: typ, Scope: "us-east-1", Name: "old", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
+		{ID: "aws/" + typ + "/us-east-1/garbled", Type: typ, Scope: "us-east-1", Name: "garbled", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: "not a time"}},
+		{ID: "aws/" + typ + "/us-east-1/unstampable", Type: typ, Scope: "us-east-1", Name: "unstampable", Deletable: true, Properties: json.RawMessage(`{}`)},
+	}, NewECSClusters(), typ, FirstSeenAge())
+	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+	ids, err := r.GetAndSetIdentifiers(run, config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"old"}, ids)
+}
+
+// A resource of a guarding type the driver could not read fails the type in that region, since what
+// it names or uses is unknown: an unreadable VPC may be a default one using a DHCP options set.
+func TestAnUnreadableGuardFailsTheType(t *testing.T) {
+	const dhcp, vpc = "AWS::EC2::DHCPOptions", "AWS::EC2::VPC"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + dhcp + "/us-east-1/dopt-1", NativeID: "dopt-1", Type: dhcp, Scope: "us-east-1", Deletable: true},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-1", NativeID: "vpc-1", Type: vpc, Scope: "us-east-1", ReadError: &clouddriver.Error{Kind: "accessDenied", Message: "denied"}},
+	}, NewEC2DhcpOptions(), dhcp, SkipWhenNamedBy(vpc, "DhcpOptionsId", "IsDefault", "true"))
+	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.Error(t, err)
+}
+
+// The resources of each driver type go in a delete call of their own, the type's own first, so a
+// composite alarm is deleted before the metric alarms it watches rather than beside them.
+func TestEachDriverTypeIsDeletedInItsOwnCallInOrder(t *testing.T) {
+	const composite, metric = "AWS::CloudWatch::CompositeAlarm", "AWS::CloudWatch::Alarm"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + metric + "/us-east-1/m", Type: metric, Scope: "us-east-1", Name: "m", Deletable: true},
+		{ID: "aws/" + composite + "/us-east-1/c", Type: composite, Scope: "us-east-1", Name: "c", Deletable: true},
+	}, NewCloudWatchAlarms(), composite, AlsoList(metric))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	_, err = r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{"aws/" + composite + "/us-east-1/c"}, {"aws/" + metric + "/us-east-1/m"}}, clouddrivertest.DeleteCalls(t))
+}

@@ -53,6 +53,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
 - A resource already gone counts as deleted rather than a warning.
 - A region the driver cannot read fails the type rather than skipping the resources it cannot read.
+- A resource whose first-seen tag the driver cannot stamp, or whose tag does not parse, is left out with a warning, where cloud-nuke's own code fails the type's list.
+- A CloudWatch composite alarm that another composite alarm watches fails its delete until the other is gone, where cloud-nuke's own code first clears its rule.
 - A resource the driver lists but cannot read, such as one whose policy denies the credentials, is left out with a warning, where cloud-nuke's own code fails the type's whole list.
 - A config recorder that only Control Tower or another AWS service may delete is left out, where cloud-nuke's own code lists it and its delete warns.
 - An ElastiCache parameter group still in use warns, as an RDS one does, where cloud-nuke's own code fails its delete.

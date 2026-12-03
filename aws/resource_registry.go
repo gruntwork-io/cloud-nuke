@@ -1,8 +1,11 @@
 package aws
 
 import (
+	"slices"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gruntwork-io/cloud-nuke/aws/resources"
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
 )
 
@@ -36,10 +39,9 @@ func GetAndInitRegisteredResources(session aws.Config, region string) []*resourc
 // 5. Instance Profiles (any remaining standalone profiles)
 // 6. Policies (now fully detached from all entities)
 func getRegisteredGlobalResources() []resources.AwsResource {
-	return []resources.AwsResource{
+	global := []resources.AwsResource{
 		resources.DriverBacked(resources.NewCloudfrontDistributions(), "AWS::CloudFront::Distribution", resources.Global(), resources.LiftProtections()),
 		resources.DriverBacked(resources.NewDBGlobalClusters(), "AWS::RDS::GlobalCluster", resources.Global()),
-		resources.DriverBacked(resources.NewCloudWatchDashboards(), "AWS::CloudWatch::Dashboard", resources.Global(), resources.TimeFromProperty("LastModified")),
 		// IAM deletion order: Users -> Groups -> Roles -> ServiceLinkedRoles -> InstanceProfiles -> Policies
 		resources.DriverBacked(resources.NewIAMUsers(), "AWS::IAM::User", resources.Global()),
 		resources.DriverBacked(resources.NewIAMGroups(), "AWS::IAM::Group", resources.Global()),
@@ -54,16 +56,22 @@ func getRegisteredGlobalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewS3MultiRegionAccessPoints(), "AWS::S3::MultiRegionAccessPoint", resources.Global()),
 		resources.DriverBacked(resources.NewS3Buckets(), "AWS::S3::Bucket", resources.Global()),
 	}
+	// The driver lists CloudWatch dashboards once, for the account; cloud-nuke's own code lists them in
+	// each region, so they stay in the regional list without a driver.
+	if clouddriver.Path("aws") != "" {
+		global = slices.Insert(global, 2, resources.DriverBacked(resources.NewCloudWatchDashboards(), "AWS::CloudWatch::Dashboard", resources.Global(), resources.TimeFromProperty("LastModified")))
+	}
+	return global
 }
 
 func getRegisteredRegionalResources() []resources.AwsResource {
 	// Note: The order is important because it determines the order of nuking resources. Some resources need to
 	// be deleted before others (Dependencies between resources exist). For example, we want to delete all EC2
 	// instances before deleting the VPC.
-	return []resources.AwsResource{
+	regional := []resources.AwsResource{
 		resources.DriverBacked(resources.NewAccessAnalyzer(), "AWS::AccessAnalyzer::Analyzer", resources.IdentifyByName()),
 		resources.DriverBacked(resources.NewACM(), "AWS::CertificateManager::Certificate", resources.NameFromProperty("DomainName"), resources.SkipWhenSet("InUseBy")),
-		resources.DriverBacked(resources.NewACMPCA(), "AWS::ACMPCA::CertificateAuthority", resources.NoName(), resources.LiftProtections()),
+		resources.DriverBacked(resources.NewACMPCA(), "AWS::ACMPCA::CertificateAuthority", resources.NoName(), resources.LiftProtections(), resources.TimeFromProperty("LastStateChangeAt")),
 		resources.NewAMIs(),
 		resources.DriverBacked(resources.NewApiGateway(), "AWS::ApiGateway::RestApi", resources.AlsoDelete("AWS::ApiGateway::BasePathMapping")),
 		resources.DriverBacked(resources.NewApiGatewayV2(), "AWS::ApiGatewayV2::Api", resources.AlsoDelete("AWS::ApiGatewayV2::ApiMapping")),
@@ -178,7 +186,7 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		// 2. Network Interfaces (ENIs must be deleted before security groups and subnets)
 		resources.NewNetworkInterface(),
 		// 3. Security Groups (must be deleted before VPC, after ENIs that reference them)
-		resources.NativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SecurityGroupIngress"), resources.AlsoDelete("AWS::EC2::SecurityGroupEgress")),
+		resources.NativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId")),
 		// 4. Network ACLs (must be deleted before subnets)
 		resources.DriverBacked(resources.NewNetworkACL(), "AWS::EC2::NetworkAcl", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SubnetNetworkAclAssociation")),
 		// 5. Subnets (after ENIs, security groups, network ACLs)
@@ -190,6 +198,17 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		// 8. DHCP Options (can be deleted after VPC since they're just disassociated)
 		resources.DriverBacked(resources.NewEC2DhcpOptions(), "AWS::EC2::DHCPOptions", resources.SkipWhenNamedBy("AWS::EC2::VPC", "DhcpOptionsId", "IsDefault", "true")),
 	}
+	// Without a driver, cloud-nuke's own code lists CloudWatch dashboards in each region, right after
+	// the alarms, as it always has.
+	if clouddriver.Path("aws") == "" {
+		for i, r := range regional {
+			if r.ResourceName() == "cloudwatch-alarm" {
+				regional = slices.Insert(regional, i+1, resources.NewCloudWatchDashboards())
+				break
+			}
+		}
+	}
+	return regional
 }
 
 func toAwsResourcesPointer(res []resources.AwsResource) []*resources.AwsResource {

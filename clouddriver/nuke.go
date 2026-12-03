@@ -3,6 +3,7 @@ package clouddriver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/gruntwork-io/cloud-nuke/resource"
@@ -35,11 +36,13 @@ func (ids *IDs) get(ident string) Resource {
 	return ids.m[ident]
 }
 
-// Nuker deletes what the run reports as each identifier through the driver, in one call that allows
-// cascades, as cloud-nuke means to remove everything it selected, and that turns off the protections
-// the driver can lift first when lift is set. A resource already gone, or one the cloud keeps
-// restorable for a while, counts as deleted.
-func (ids *IDs) Nuker(lift bool) resource.NukerFunc[*Client] {
+// Nuker deletes what the run reports as each identifier through the driver, in calls that allow
+// cascades, as cloud-nuke means to remove everything it selected, and that turn off the protections
+// the driver can lift first when lift is set. The resources of each driver type go in a call of their
+// own, in the order order gives, since the driver deletes one call's items side by side: a CloudWatch
+// composite alarm is deleted before the metric alarms it watches. A resource already gone, or one the
+// cloud keeps restorable for a while, counts as deleted.
+func (ids *IDs) Nuker(lift bool, order ...string) resource.NukerFunc[*Client] {
 	return resource.BulkResultDeleter(func(ctx context.Context, c *Client, idents []string) []resource.NukeResult {
 		listed := make([]Resource, len(idents))
 		driverIDs := make([]string, len(idents))
@@ -47,15 +50,39 @@ func (ids *IDs) Nuker(lift bool) resource.NukerFunc[*Client] {
 			listed[i] = ids.get(ident)
 			driverIDs[i] = listed[i].ID
 		}
-		outcomes, err := c.Delete(ctx, listed, lift)
+		types := slices.Clone(order)
+		for _, r := range listed {
+			if !slices.Contains(types, r.Type) {
+				types = append(types, r.Type)
+			}
+		}
 		byID := map[string]DeleteResult{}
-		for _, o := range outcomes {
-			byID[o.ID] = o
+		failed := map[string]error{}
+		for _, typ := range types {
+			var batch []Resource
+			for _, r := range listed {
+				if r.Type == typ {
+					batch = append(batch, r)
+				}
+			}
+			if len(batch) == 0 {
+				continue
+			}
+			outcomes, err := c.Delete(ctx, batch, lift)
+			for _, r := range batch {
+				if err != nil {
+					failed[r.ID] = err
+				}
+			}
+			for _, o := range outcomes {
+				byID[o.ID] = o
+			}
 		}
 		results := make([]resource.NukeResult, len(idents))
 		for i, ident := range idents {
 			results[i].Identifier = ident
 			o, ok := byID[driverIDs[i]]
+			err := failed[driverIDs[i]]
 			switch {
 			case err != nil:
 				results[i].Error = err
