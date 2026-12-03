@@ -82,8 +82,8 @@ func listEC2Endpoints(ctx context.Context, client EC2EndpointsAPI, scope resourc
 
 			firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, endpoint.VpcEndpointId, util.ConvertTypesTagsToMap(endpoint.Tags))
 			if err != nil {
-				logging.Errorf("Unable to retrieve tags for endpoint %s", aws.ToString(endpoint.VpcEndpointId))
-				return nil, err
+				logging.Errorf("Unable to retrieve tags for endpoint %s: %v", aws.ToString(endpoint.VpcEndpointId), err)
+				continue
 			}
 
 			tagMap := util.ConvertTypesTagsToMap(endpoint.Tags)
