@@ -690,3 +690,22 @@ func TestASnapshotIsNamedByItsIdentifierNotItsARN(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, ids, "an anchored exclude keeps the snapshot")
 }
+
+// A VPC's delete takes a route table's subnet associations before the route table, which AWS refuses
+// to delete while a subnet uses it; an association names its route table, not the VPC.
+func TestAVPCsRouteTableGoesAfterItsAssociations(t *testing.T) {
+	const vpc, assoc, rt, subnet = "AWS::EC2::VPC", "AWS::EC2::SubnetRouteTableAssociation", "AWS::EC2::RouteTable", "AWS::EC2::Subnet"
+	v := "aws/" + vpc + "/us-east-1/vpc-1"
+	table, sn := "aws/"+rt+"/us-east-1/rtb-1", "aws/"+subnet+"/us-east-1/subnet-1"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: v, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "doomed"}, Deletable: true},
+		{ID: table, Type: rt, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
+		{ID: sn, Type: subnet, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
+		{ID: "aws/" + assoc + "/us-east-1/rtbassoc-1", Type: assoc, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: table, Property: "RouteTableId"}, {ID: sn, Property: "SubnetId"}}},
+	}, NewEC2VPC(), vpc, NameFromTag("Name"), AlsoDelete(assoc), AlsoDelete(rt), AlsoDelete(subnet))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	_, err = r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Equal(t, []string{"aws/" + assoc + "/us-east-1/rtbassoc-1", table, sn, v}, clouddrivertest.Deleted(t))
+}
