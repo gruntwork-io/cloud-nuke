@@ -20,3 +20,12 @@ func TestADriverErrorReadsAsTheAWSErrorCloudNukesChecksKnow(t *testing.T) {
 	require.False(t, util.IsWarningError(&Error{Kind: "notDeletable", Message: "its termination protection is on"}))
 	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", Message: "not authorized"}))
 }
+
+// A scope status the client does not know is read as unknown, so a list never looks complete because
+// of a status added later.
+func TestAnUnknownScopeStatusIsUnread(t *testing.T) {
+	require.True(t, unreadStatus("someday"))
+	require.True(t, unreadStatus("unknown"))
+	require.False(t, unreadStatus("ok"))
+	require.False(t, unreadStatus("disabled"))
+}

@@ -6,14 +6,52 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 )
 
-const fixtureEnv = "CLOUDDRIVERTEST_RESOURCES"
+const (
+	fixtureEnv = "CLOUDDRIVERTEST_RESOURCES"
+	// deletedEnv names a file the stand-in appends each ID it deletes to, one per line.
+	deletedEnv = "CLOUDDRIVERTEST_DELETED"
+	// updatedEnv names a file the stand-in appends each update to, as the ID, a space and the patch.
+	updatedEnv = "CLOUDDRIVERTEST_UPDATED"
+	// callsEnv names a file the stand-in appends each delete call to, as the IDs it asked for, one call
+	// per line.
+	callsEnv = "CLOUDDRIVERTEST_DELETE_CALLS"
+)
+
+// DeleteCalls returns the IDs each delete call asked for so far in the test, one call each, in order.
+func DeleteCalls(t *testing.T) [][]string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(callsEnv))
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line != "" {
+			calls = append(calls, strings.Fields(line))
+		}
+	}
+	return calls
+}
+
+// Updated returns each update the stand-in took so far in the test, as the ID, a space and the patch.
+func Updated(t *testing.T) []string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(updatedEnv))
+	return strings.Split(strings.TrimSpace(string(b)), "\n")
+}
+
+// Deleted returns the IDs the stand-in deleted so far in the test, in the order it deleted them.
+func Deleted(t *testing.T) []string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(deletedEnv))
+	return strings.Fields(string(b))
+}
 
 // ServeIfAsked makes the test binary the stand-in driver when a test started it as one, and exits
 // once its input closes. Call it first in TestMain.
@@ -30,8 +68,9 @@ func ServeIfAsked() {
 
 // Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. A list
 // answers the resources of its type in the scopes it names. A delete fails every ID unless it allows
-// cascades, which cloud-nuke always does, and fails a resource that is not deletable with
-// notDeletable, as the driver does. It also fails an ID it does not hold, where the driver would
+// cascades, which cloud-nuke always does, fails one whose expect differs from the resource's uid or
+// creation time with conflict, and fails a resource that is not deletable with notDeletable, as the
+// driver does. It also fails an ID it does not hold, where the driver would
 // answer alreadyGone, so a test sees the client send only IDs it listed. The end of a resource's ID
 // picks other answers:
 //
@@ -47,6 +86,9 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 		t.Fatal(err)
 	}
 	t.Setenv(fixtureEnv, string(raw))
+	t.Setenv(deletedEnv, filepath.Join(t.TempDir(), "deleted"))
+	t.Setenv(updatedEnv, filepath.Join(t.TempDir(), "updated"))
+	t.Setenv(callsEnv, filepath.Join(t.TempDir(), "calls"))
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
 
@@ -70,8 +112,9 @@ func serve(resources []clouddriver.Resource) {
 			answer(map[string]any{})
 		case "list":
 			var p struct {
-				Type   string   `json:"type"`
-				Scopes []string `json:"scopes"`
+				Type              string   `json:"type"`
+				Scopes            []string `json:"scopes"`
+				IncludeProperties bool     `json:"includeProperties"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			n := 0
@@ -85,7 +128,11 @@ func serve(resources []clouddriver.Resource) {
 					continue
 				}
 				n++
-				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"request": req.ID, "resource": r}})
+				// A resource carries its properties only when the list asks for them, as the driver's does.
+				if !p.IncludeProperties {
+					r.Properties = nil
+				}
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"requestId": req.ID, "resource": r}})
 			}
 			var scopes []any
 			for _, sc := range p.Scopes {
@@ -98,25 +145,48 @@ func serve(resources []clouddriver.Resource) {
 			answer(map[string]any{"count": n, "scopes": scopes})
 		case "delete":
 			var p struct {
-				IDs          []string `json:"ids"`
-				AllowCascade bool     `json:"allowCascade"`
+				IDs             []json.RawMessage `json:"ids"`
+				AllowCascade    bool              `json:"allowCascade"`
+				LiftProtections bool              `json:"liftProtections"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
-			locked, held := map[string]bool{}, map[string]bool{}
+			// The driver refuses a delete of more than 100 IDs whole.
+			if len(p.IDs) > 100 {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": "a delete takes at most 100 ids"}})
+				continue
+			}
+			byID := map[string]clouddriver.Resource{}
 			for _, r := range resources {
-				locked[r.ID], held[r.ID] = !r.Deletable, true
+				byID[r.ID] = r
 			}
 			fail := func(id, kind, message string) map[string]any {
 				return map[string]any{"id": id, "status": "error", "error": map[string]any{"kind": kind, "message": message}}
 			}
 			var results []any
-			for _, id := range p.IDs {
+			var asked []string
+			for _, raw := range p.IDs {
+				// An entry is a bare id, or an id with what the tool expects of it.
+				var item struct {
+					ID     string           `json:"id"`
+					Expect *json.RawMessage `json:"expect"`
+				}
+				if json.Unmarshal(raw, &item.ID) != nil {
+					_ = json.Unmarshal(raw, &item)
+				}
+				id := item.ID
+				asked = append(asked, id)
+				r, held := byID[id]
+				expect, empty := expectIn(item.Expect)
 				switch {
+				case empty:
+					results = append(results, fail(id, "invalidParams", "an expect must name uid or createdAt"))
 				case !p.AllowCascade:
 					results = append(results, fail(id, "cascadeNotAllowed", "deleting "+id+" takes its children"))
-				case !held[id]:
+				case !held:
 					results = append(results, fail(id, "invalidParams", "the stand-in holds no resource "+id))
-				case locked[id]:
+				case !expect.matches(r):
+					results = append(results, fail(id, "expectMismatch", id+" is another resource than the one expected"))
+				case !r.Deletable && (!p.LiftProtections || !r.Liftable):
 					results = append(results, fail(id, "notDeletable", id+" cannot be deleted"))
 				case strings.HasSuffix(id, "/refused"):
 					results = append(results, fail(id, "dependencyViolation", "something still uses "+id))
@@ -129,11 +199,73 @@ func serve(resources []clouddriver.Resource) {
 					results = append(results, map[string]any{"id": id, "status": "pending"})
 				default:
 					results = append(results, map[string]any{"id": id, "status": "deleted"})
+					if f, err := os.OpenFile(os.Getenv(deletedEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+						_, _ = f.WriteString(id + "\n")
+						_ = f.Close()
+					}
 				}
 			}
+			if f, err := os.OpenFile(os.Getenv(callsEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(strings.Join(asked, " ") + "\n")
+				_ = f.Close()
+			}
 			answer(map[string]any{"results": results})
+		case "update":
+			var p struct {
+				ID     string           `json:"id"`
+				Patch  json.RawMessage  `json:"patch"`
+				Expect *json.RawMessage `json:"expect"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			var current clouddriver.Resource
+			for _, r := range resources {
+				if r.ID == p.ID {
+					current = r
+				}
+			}
+			if strings.HasSuffix(p.ID, "/unstampable") {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "not allowed to tag " + p.ID, "data": map[string]any{"kind": "accessDenied"}}})
+				continue
+			}
+			if expect, empty := expectIn(p.Expect); empty || !expect.matches(current) {
+				kind := map[bool]string{true: "invalidParams", false: "expectMismatch"}[empty]
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "refused", "data": map[string]any{"kind": kind}}})
+				continue
+			}
+			if p.Expect != nil {
+				p.Patch = append(append(p.Patch[:len(p.Patch):len(p.Patch)], " expect "...), *p.Expect...)
+			}
+			if f, err := os.OpenFile(os.Getenv(updatedEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(p.ID + " " + string(p.Patch) + "\n")
+				_ = f.Close()
+			}
+			answer(map[string]any{"status": "updated"})
 		default:
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unknown method " + req.Method}})
 		}
 	}
+}
+
+// expectation is what a tool expects of a resource it changes.
+type expectation struct {
+	UID       string `json:"uid"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// expectIn reads an expect, and says whether it was sent empty, which the driver refuses.
+func expectIn(raw *json.RawMessage) (expectation, bool) {
+	var e expectation
+	if raw == nil {
+		return e, false
+	}
+	_ = json.Unmarshal(*raw, &e)
+	return e, e.UID == "" && e.CreatedAt == ""
+}
+
+// matches says whether r is still the resource e expects.
+func (e expectation) matches(r clouddriver.Resource) bool {
+	if e.UID != "" && e.UID != r.UID {
+		return false
+	}
+	return e.CreatedAt == "" || r.CreatedAt != nil && e.CreatedAt == r.CreatedAt.UTC().Format(time.RFC3339)
 }
