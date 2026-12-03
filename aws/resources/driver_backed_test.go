@@ -675,3 +675,18 @@ func TestEachDriverTypeIsDeletedInItsOwnCallInOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, [][]string{{"aws/" + composite + "/us-east-1/c"}, {"aws/" + metric + "/us-east-1/m"}}, clouddrivertest.DeleteCalls(t))
 }
+
+// A type reported by one property and named by the same, as an RDS snapshot by DBSnapshotIdentifier,
+// matches an anchored names_regex on that identifier rather than on the snapshot's ARN, which the
+// driver gives as its native id.
+func TestASnapshotIsNamedByItsIdentifierNotItsARN(t *testing.T) {
+	const typ = "AWS::RDS::DBSnapshot"
+	arn := "arn:aws:rds:us-east-1:1:snapshot:prod-nightly"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/" + arn, NativeID: arn, Type: typ, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"DBSnapshotIdentifier":"prod-nightly","Status":"available"}`)},
+	}, NewRdsSnapshot(), typ, IdentifyByProperty("DBSnapshotIdentifier"), NameFromProperty("DBSnapshotIdentifier"))
+	keep := config.Config{RDSSnapshot: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: matching(`^prod-`)}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), keep)
+	require.NoError(t, err)
+	require.Empty(t, ids, "an anchored exclude keeps the snapshot")
+}
