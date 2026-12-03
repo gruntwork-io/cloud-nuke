@@ -403,6 +403,11 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					}
 				}
 				if at == nil && o.firstSeen {
+					// A resource the config leaves out by name or tag is never changed by the run, as on
+					// cloud-nuke's own code.
+					if !passesNameAndTagRules(cfg, aws.String(o.name(one)), one.Tags) {
+						continue
+					}
 					var stamped bool
 					var err error
 					at, stamped, err = firstSeen(ctx, d, one)

@@ -372,6 +372,23 @@ func TestFirstSeenAgeReadsOrStampsTheTag(t *testing.T) {
 	require.Contains(t, updates[0], `expect {"uid":"u-new"}`)
 }
 
+// A resource the config leaves out by name is not stamped, so the run changes nothing it keeps.
+func TestARunStampsNothingTheConfigLeavesOut(t *testing.T) {
+	const typ = "AWS::SNS::Topic"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/keep", Type: typ, Scope: "us-east-1", Name: "keep", Deletable: true, Properties: json.RawMessage(`{}`)},
+		{ID: "aws/" + typ + "/us-east-1/gone", Type: typ, Scope: "us-east-1", Name: "gone", Deletable: true, Properties: json.RawMessage(`{}`)},
+	}, NewSNSTopic(), typ, FirstSeenAge())
+	cfg := config.Config{SNS: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: matching(`^keep$`)}}}
+	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+	ids, err := r.GetAndSetIdentifiers(run, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gone"}, ids)
+	updates := clouddrivertest.Updated(t)
+	require.Len(t, updates, 1)
+	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/gone "), updates[0])
+}
+
 // TimeFromProperty dates a resource by a time in its description, as cloud-nuke's own code dates a
 // secret by its last access, and by its creation time when it has none.
 func TestTimeFromPropertyDatesByThePropertyElseCreation(t *testing.T) {
