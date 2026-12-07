@@ -425,16 +425,12 @@ func flatten(err error) []error {
 	return []error{err}
 }
 
-// NukeAll deletes everything a scan found, in rounds. A round runs the targets
-// concurrently up to parallelism, except the ones a provider marked Last, which
-// run after the rest. A delete often fails only because something the round
-// deletes later still depended on it, or because of a rate limit, so while a
-// round deletes anything the next retries what it failed to delete. Each
-// identifier is reported once, with its last result.
-//
-// Findings under an ID that is not one of the targets are a hard error and
-// nothing is deleted, since a caller who scanned one set of targets and nukes
-// another would otherwise leave those resources alive and report success.
+// NukeAll deletes everything a scan found, in rounds, and reports each
+// identifier once, with its last result. A delete often fails only because
+// something deleted later still depended on it, or because of a rate limit, so
+// while a round deletes anything the next retries what it failed to delete.
+// Findings under an ID that is not one of the targets fail the call before
+// anything is deleted.
 func NukeAll(ctx context.Context, p Provider, found *Found, req NukeRequest, collector *reporting.Collector) error {
 	req = req.withDefaults()
 	ctx = context.WithValue(ctx, util.ParallelismKey, req.Parallelism)
@@ -517,8 +513,9 @@ type failure struct {
 }
 
 // nukeRound tries every attempt once, keyed by Target.ID, and returns how many
-// identifiers it deleted and which it failed to, keyed the same way. It reports
-// each deleted identifier; a failure is reported once no round will retry it.
+// identifiers it deleted and which it failed to, keyed the same way. Targets run
+// concurrently up to limit, except the ones marked Last, which run after the
+// rest. It reports each deletion; a failure is reported once no round retries it.
 func nukeRound(ctx context.Context, p Provider, targets []Target, work map[string][]attempt, req NukeRequest, limit int, collector *reporting.Collector) (int, map[string][]failure, error) {
 	var mu sync.Mutex
 	deleted := 0
@@ -556,7 +553,9 @@ func nukeRound(ctx context.Context, p Provider, targets []Target, work map[strin
 			return nil
 		})
 	}
-	_ = eg.Wait()
+	if err := eg.Wait(); err != nil {
+		stopped = multierror.Append(stopped, err)
+	}
 
 	for _, target := range targets {
 		if target.Last && len(work[target.ID]) > 0 {
@@ -584,129 +583,117 @@ func retries(failed map[string][]failure) map[string][]attempt {
 	return work
 }
 
-// reportFailures reports what no round deleted and returns the run's errors: one
-// per target and resource type, naming each identifier that failed with more
-// than a warning.
+// reportFailures reports what no round deleted and returns the run's errors:
+// one per target and resource type, naming each identifier that failed with
+// more than a warning.
 func reportFailures(targets []Target, failed map[string][]failure, collector *reporting.Collector) *multierror.Error {
 	var allErrors *multierror.Error
 	for _, target := range targets {
-		var errs *multierror.Error
-		for i, f := range failed[target.ID] {
+		errs := make(map[NukeableResource]*multierror.Error)
+		var order []NukeableResource
+		for _, f := range failed[target.ID] {
+			warning := util.IsWarningError(f.result.Error)
 			collector.Emit(reporting.ResourceDeleted{
 				ResourceType: f.resource.ResourceName(),
 				Region:       target.label(),
 				Identifier:   f.result.Identifier,
-				Success:      false,
-				Warning:      util.IsWarningError(f.result.Error),
+				Warning:      warning,
 				Error:        f.result.Error.Error(),
 			})
-			if !util.IsWarningError(f.result.Error) {
-				errs = multierror.Append(errs, fmt.Errorf("%s: %w", f.result.Identifier, f.result.Error))
-			}
-
-			// One error per run of failures of the same resource type.
-			next := i + 1
-			if next < len(failed[target.ID]) && failed[target.ID][next].resource == f.resource {
+			if warning {
 				continue
 			}
-			if errs != nil {
-				allErrors = multierror.Append(allErrors,
-					fmt.Errorf("[%s] %s: %w", target.label(), f.resource.ResourceName(), errs))
-
-				// Aggregated failure counts per resource type, which is what the
-				// per-provider loops reported before the engine owned this.
-				telemetry.TrackEvent(telemetry.EventContext{
-					EventName: fmt.Sprintf("error:Nuke:%s", f.resource.ResourceName()),
-				}, map[string]interface{}{"region": target.label()})
+			if _, ok := errs[f.resource]; !ok {
+				order = append(order, f.resource)
 			}
-			errs = nil
+			errs[f.resource] = multierror.Append(errs[f.resource], fmt.Errorf("%s: %w", f.result.Identifier, f.result.Error))
+		}
+		for _, r := range order {
+			allErrors = multierror.Append(allErrors, fmt.Errorf("[%s] %s: %w", target.label(), r.ResourceName(), errs[r]))
+			telemetry.TrackEvent(telemetry.EventContext{
+				EventName: fmt.Sprintf("error:Nuke:%s", r.ResourceName()),
+			}, map[string]interface{}{"region": target.label()})
 		}
 	}
 	return allErrors
 }
 
 // nukeOneTarget tries one target's attempts in order and returns how many
-// identifiers it deleted and which it failed to.
+// identifiers it deleted and which it failed to. Every identifier is sent,
+// including one IsNukable could not confirm: most AWS verifiers answer a
+// successful dry run with an error, so filtering on it would skip deletable
+// resources.
 func nukeOneTarget(ctx context.Context, p Provider, target Target, work []attempt, req NukeRequest, collector *reporting.Collector) (int, []failure, error) {
 	deleted := 0
 	var failed []failure
-
 	for _, a := range work {
-		r := a.resource
-		// A cancelled run stops deleting. Waking from a pause is not enough on
-		// its own: the next batch would go out after the caller asked the run
-		// to stop, and the run would report success.
-		if err := ctx.Err(); err != nil {
-			return deleted, failed, fmt.Errorf("[%s] %w", target.label(), err)
-		}
-
-		// Every identifier the scan found is sent to the provider, including one
-		// IsNukable reported as not nukable. The GCP loop used to filter here and
-		// no GCP resource sets a PermissionVerifier, so that filter never did
-		// anything; the first GCP resource to add one will be deleted even though
-		// the scan reported it as not nukable. A dry-run verifier answers a
-		// successful check with the error "Request would have succeeded, but
-		// DryRun flag is set", and 15 of the 22 AWS verifiers return that error
-		// unchanged, so filtering on IsNukable here would stop deleting EBS
-		// volumes, Elastic IPs, key pairs and every IPAM resource. The scan
-		// reports what it could not verify; the delete still tries.
-		batches := util.Split(a.identifiers, r.MaxBatchSize())
+		batches := util.Split(a.identifiers, a.resource.MaxBatchSize())
 		for i, batch := range batches {
+			// A cancelled run stops before its next batch, even one a pause
+			// woke for.
 			if err := ctx.Err(); err != nil {
 				return deleted, failed, fmt.Errorf("[%s] %w", target.label(), err)
 			}
 
-			collector.Emit(reporting.NukeProgress{
-				ResourceType: r.ResourceName(),
-				Region:       target.label(),
-				BatchSize:    len(batch),
-			})
+			n, f, err := nukeBatch(ctx, a.resource, target, batch, collector)
+			deleted += n
+			failed = append(failed, f...)
 
-			results, err := r.Nuke(ctx, batch)
-
-			answered := make(map[string]bool, len(results))
-			for _, result := range results {
-				answered[result.Identifier] = true
-				if result.Error != nil {
-					failed = append(failed, failure{resource: r, result: result})
-					continue
-				}
-				deleted++
-				collector.Emit(reporting.ResourceDeleted{
-					ResourceType: r.ResourceName(),
-					Region:       target.label(),
-					Identifier:   result.Identifier,
-					Success:      true,
-				})
-			}
-			// A batch that failed as a whole, such as a client that never
-			// initialized, answers for none of its identifiers.
-			if err != nil {
-				for _, id := range batch {
-					if !answered[id] {
-						failed = append(failed, failure{resource: r, result: NukeResult{Identifier: id, Error: err}})
-					}
-				}
-			}
-
-			// A batch fails one identifier at a time, so it can hold a rate
-			// limit and a real failure together. The engine waits out the
-			// limit either way, and the next round retries both.
+			wait := time.Duration(0)
 			if err != nil && rateLimited(p, err) {
 				logging.Debug("Request limit reached. Waiting before making new requests")
-				if err := pause(ctx, req.ThrottlePause); err != nil {
-					return deleted, failed, fmt.Errorf("[%s] %w", target.label(), err)
-				}
+				wait = req.ThrottlePause
 			}
-
 			if i != len(batches)-1 {
-				logging.Debugf("Sleeping for %s before processing next batch...", req.BatchPause)
-				if err := pause(ctx, req.BatchPause); err != nil {
-					return deleted, failed, fmt.Errorf("[%s] %w", target.label(), err)
-				}
+				wait += req.BatchPause
+			}
+			if wait == 0 {
+				continue
+			}
+			if err := pause(ctx, wait); err != nil {
+				return deleted, failed, fmt.Errorf("[%s] %w", target.label(), err)
 			}
 		}
 	}
-
 	return deleted, failed, nil
+}
+
+// nukeBatch deletes one batch and reports each identifier it deleted. It
+// returns the failures, including every identifier of a batch that failed as a
+// whole, such as one whose client never initialized, and Nuke's error.
+func nukeBatch(ctx context.Context, r NukeableResource, target Target, batch []string, collector *reporting.Collector) (int, []failure, error) {
+	collector.Emit(reporting.NukeProgress{
+		ResourceType: r.ResourceName(),
+		Region:       target.label(),
+		BatchSize:    len(batch),
+	})
+
+	results, err := r.Nuke(ctx, batch)
+
+	deleted := 0
+	var failed []failure
+	answered := make(map[string]bool, len(results))
+	for _, result := range results {
+		answered[result.Identifier] = true
+		if result.Error != nil {
+			failed = append(failed, failure{resource: r, result: result})
+			continue
+		}
+		deleted++
+		collector.Emit(reporting.ResourceDeleted{
+			ResourceType: r.ResourceName(),
+			Region:       target.label(),
+			Identifier:   result.Identifier,
+			Success:      true,
+		})
+	}
+	if err == nil {
+		return deleted, failed, nil
+	}
+	for _, id := range batch {
+		if !answered[id] {
+			failed = append(failed, failure{resource: r, result: NukeResult{Identifier: id, Error: err}})
+		}
+	}
+	return deleted, failed, err
 }
