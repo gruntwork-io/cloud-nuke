@@ -191,9 +191,13 @@ type cloudRunServicesClient struct {
 }
 
 func (c cloudRunServicesClient) ListLocations(ctx context.Context, projectID string) ([]string, error) {
+	return listCloudRunLocations(ctx, c.locations, projectID)
+}
+
+func listCloudRunLocations(ctx context.Context, locations *runv1.APIService, projectID string) ([]string, error) {
 	var found []string
 
-	call := c.locations.Projects.Locations.List("projects/" + projectID)
+	call := locations.Projects.Locations.List("projects/" + projectID)
 	if err := call.Pages(ctx, func(page *runv1.ListLocationsResponse) error {
 		for _, location := range page.Locations {
 			if location != nil && location.LocationId != "" {
@@ -257,7 +261,7 @@ func (c cloudRunServicesClient) DeleteService(ctx context.Context, name string) 
 	// Cloud Run answers a delete with an operation, and the service is still
 	// there until it finishes. Returning early would report a deleted service
 	// that a later list still answers with.
-	return c.waitForOperation(ctx, operation)
+	return waitForCloudRunOperation(ctx, c.services, operation)
 }
 
 // cloudRunOperationWait is how long each wait call blocks server side. The API
@@ -265,10 +269,10 @@ func (c cloudRunServicesClient) DeleteService(ctx context.Context, name string) 
 // call rather than a delay the run always pays.
 const cloudRunOperationWait = 30 * time.Second
 
-// waitForOperation asks the API to hold the connection open until the operation
-// finishes, and asks again while it has not. The call is explicitly best
-// effort and may answer early, so one answer is not proof it is done.
-func (c cloudRunServicesClient) waitForOperation(ctx context.Context, operation *runv2.GoogleLongrunningOperation) error {
+// waitForCloudRunOperation asks the API to hold the connection open until the
+// operation finishes, and asks again while it has not. The call is explicitly
+// best effort and may answer early, so one answer is not proof it is done.
+func waitForCloudRunOperation(ctx context.Context, services *runv2.Service, operation *runv2.GoogleLongrunningOperation) error {
 	if operation == nil {
 		return nil
 	}
@@ -279,7 +283,7 @@ func (c cloudRunServicesClient) waitForOperation(ctx context.Context, operation 
 		}
 
 		request := &runv2.GoogleLongrunningWaitOperationRequest{Timeout: fmt.Sprintf("%ds", int(cloudRunOperationWait.Seconds()))}
-		answer, err := c.services.Projects.Locations.Operations.Wait(operation.Name, request).Context(ctx).Do()
+		answer, err := services.Projects.Locations.Operations.Wait(operation.Name, request).Context(ctx).Do()
 		if err != nil {
 			return fmt.Errorf("waiting for the delete to finish: %w", err)
 		}

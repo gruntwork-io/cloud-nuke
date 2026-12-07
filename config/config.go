@@ -167,6 +167,7 @@ type Config struct {
 	ComputeInstance     ResourceType `yaml:"ComputeInstance"`
 	GcpCloudSQLInstance ResourceType `yaml:"GcpCloudSQLInstance"`
 	GcpCloudRunService  ResourceType `yaml:"GcpCloudRunService"`
+	GcpCloudRunJob      ResourceType `yaml:"GcpCloudRunJob"`
 }
 
 // allResourceTypes returns pointers to the embedded ResourceType for every
@@ -316,6 +317,7 @@ func (c *Config) allResourceTypes() []*ResourceType {
 		&c.ComputeInstance,
 		&c.GcpCloudSQLInstance,
 		&c.GcpCloudRunService,
+		&c.GcpCloudRunJob,
 	}
 }
 
