@@ -14,6 +14,15 @@ import (
 
 // GetAllResources - Lists all aws resources
 func GetAllResources(c context.Context, query *Query, configObj config.Config, collector *reporting.Collector) (*AwsAccountResources, error) {
+	// A section no registered type reads filters nothing, so the run stops
+	// rather than delete what the section was written to keep.
+	known := ListResourceTypes()
+	for name := range configObj.ByTypeName {
+		if !slices.Contains(known, name) {
+			return nil, fmt.Errorf("the config file has a section for %s, which no resource type in this version of cloud-nuke reads", name)
+		}
+	}
+
 	configObj.AddExcludeAfterTime(query.ExcludeAfter)
 	configObj.AddIncludeAfterTime(query.IncludeAfter)
 	configObj.AddIncludeTags(query.IncludeTags)

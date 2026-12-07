@@ -1,12 +1,16 @@
 package aws
 
 import (
+	"context"
 	"os"
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/config"
+	"github.com/gruntwork-io/cloud-nuke/reporting"
 	"github.com/gruntwork-io/cloud-nuke/telemetry"
 	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // hasAWSCredentials checks if AWS credentials are available via environment variables.
@@ -155,4 +159,13 @@ func TestGetTargetRegions(t *testing.T) {
 		assert.Equal(t, outputRegions, testCase.outputRegions)
 		assert.NotEqual(t, err, nil)
 	}
+}
+
+func TestGetAllResourcesRefusesASectionNoTypeReads(t *testing.T) {
+	cfg := config.Config{ByTypeName: map[string]*config.ResourceType{"AWS::EC2::ClientVpnEndpoint": {}}}
+
+	_, err := GetAllResources(context.Background(), &Query{}, cfg, reporting.NewCollector())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AWS::EC2::ClientVpnEndpoint")
 }

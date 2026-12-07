@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -167,14 +168,34 @@ type Config struct {
 	ComputeInstance     ResourceType `yaml:"ComputeInstance"`
 	GcpCloudSQLInstance ResourceType `yaml:"GcpCloudSQLInstance"`
 	GcpCloudRunService  ResourceType `yaml:"GcpCloudRunService"`
+
+	// ByTypeName holds the sections named by an AWS type name, such as
+	// AWS::EC2::ClientVpnEndpoint, for a type with no field above.
+	ByTypeName map[string]*ResourceType `yaml:",inline"`
+
+	// defaults is what ForType gives a type the file has no section for, so the
+	// command line's filters reach it too.
+	defaults ResourceType
 }
 
-// allResourceTypes returns pointers to the embedded ResourceType for every
-// resource field in Config. This replaces the old reflection-based approach
-// with a type-safe enumeration. If you add a new field to Config, add it here
-// too — TestAllResourceTypesComplete will catch any omission.
+// awsTypeName matches an AWS type name, such as AWS::EC2::VPC.
+var awsTypeName = regexp.MustCompile(`^AWS::[A-Za-z0-9]+::[A-Za-z0-9]+$`)
+
+// ForType returns the section for an AWS type name, or, where the file has
+// none, one holding only the command line's filters.
+func (c Config) ForType(name string) ResourceType {
+	if rt, ok := c.ByTypeName[name]; ok && rt != nil {
+		return *rt
+	}
+	return c.defaults
+}
+
+// allResourceTypes returns pointers to every section a command-line filter
+// applies to. A new field in Config is added here too, which
+// TestAllResourceTypesComplete checks.
 func (c *Config) allResourceTypes() []*ResourceType {
-	return []*ResourceType{
+	all := []*ResourceType{
+		&c.defaults,
 		&c.ACM,
 		&c.ACMPCA,
 		&c.AMI,
@@ -317,6 +338,12 @@ func (c *Config) allResourceTypes() []*ResourceType {
 		&c.GcpCloudSQLInstance,
 		&c.GcpCloudRunService,
 	}
+	for _, rt := range c.ByTypeName {
+		if rt != nil {
+			all = append(all, rt)
+		}
+	}
+	return all
 }
 
 // allEC2ResourceTypes returns pointers to the EC2ResourceType fields in Config.
@@ -475,6 +502,14 @@ func GetConfig(filePath string) (*Config, error) {
 	err = yaml.UnmarshalStrict(yamlFile, &configObj)
 	if err != nil {
 		return nil, err
+	}
+
+	// ByTypeName takes every key no field names, so a misspelled key is
+	// refused here instead of by the strict decode.
+	for name := range configObj.ByTypeName {
+		if !awsTypeName.MatchString(name) {
+			return nil, fmt.Errorf("%s: unknown resource type %q: a section is named by a resource type in the documentation or an AWS type name, such as AWS::EC2::VPC", filePath, name)
+		}
 	}
 
 	return &configObj, nil

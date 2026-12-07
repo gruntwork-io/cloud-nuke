@@ -980,6 +980,8 @@ func TestAllResourceTypesComplete(t *testing.T) {
 			rtPtr = field.FieldByName("ResourceType").Addr().Pointer()
 		case reflect.TypeOf(KMSCustomerKeyResourceType{}):
 			rtPtr = field.FieldByName("ResourceType").Addr().Pointer()
+		case reflect.TypeOf(map[string]*ResourceType{}):
+			continue
 		default:
 			t.Fatalf("Config field %q has unexpected type %s", fieldName, field.Type())
 		}
@@ -1035,4 +1037,51 @@ func TestShouldIncludeBasedOnTag_NilTagsSafety(t *testing.T) {
 	// When no include tag filters specified, resource without tag support should be included
 	r2 := ResourceType{}
 	assert.True(t, r2.ShouldIncludeBasedOnTag(nil))
+}
+
+func TestConfigReadsASectionNamedByAnAWSTypeName(t *testing.T) {
+	content := []byte("S3:\n  include:\n    names_regex:\n      - \"^keep\"\nAWS::EC2::ClientVpnEndpoint:\n  exclude:\n    names_regex:\n      - \"^prod-\"\n  timeout: 5m\n")
+	tmpFile := filepath.Join(t.TempDir(), "by-type.yaml")
+	require.NoError(t, os.WriteFile(tmpFile, content, 0644))
+
+	c, err := GetConfig(tmpFile)
+	require.NoError(t, err)
+
+	rt := c.ForType("AWS::EC2::ClientVpnEndpoint")
+	assert.Equal(t, "5m", rt.Timeout)
+	assert.False(t, rt.ShouldInclude(ResourceValue{Name: aws.String("prod-vpn")}))
+	assert.True(t, rt.ShouldInclude(ResourceValue{Name: aws.String("dev-vpn")}))
+	assert.Equal(t, "^keep", c.S3.IncludeRule.NamesRegExp[0].RE.String())
+}
+
+func TestConfigRefusesAKeyThatIsNeitherAFieldNorAnAWSTypeName(t *testing.T) {
+	for _, key := range []string{"BogusKey", "AWS::EC2", "aws::ec2::vpc"} {
+		content := []byte(key + ":\n  timeout: 5m\n")
+		tmpFile := filepath.Join(t.TempDir(), "bad.yaml")
+		require.NoError(t, os.WriteFile(tmpFile, content, 0644))
+
+		_, err := GetConfig(tmpFile)
+		require.Error(t, err, key)
+		assert.Contains(t, err.Error(), key)
+	}
+}
+
+func TestCommandLineFiltersReachATypeTheFileDoesNotName(t *testing.T) {
+	content := []byte("AWS::EC2::ClientVpnEndpoint:\n  exclude:\n    names_regex:\n      - \"^prod-\"\n")
+	tmpFile := filepath.Join(t.TempDir(), "by-type.yaml")
+	require.NoError(t, os.WriteFile(tmpFile, content, 0644))
+	c, err := GetConfig(tmpFile)
+	require.NoError(t, err)
+
+	cutoff := time.Now().Add(-time.Hour)
+	c.AddExcludeAfterTime(&cutoff)
+	c.AddTimeout(aws.Duration(10 * time.Minute))
+
+	recent := time.Now()
+	for _, name := range []string{"AWS::EC2::ClientVpnEndpoint", "AWS::EC2::CarrierGateway"} {
+		rt := c.ForType(name)
+		assert.Equal(t, "10m0s", rt.Timeout, name)
+		assert.False(t, rt.ShouldInclude(ResourceValue{Name: aws.String("dev"), Time: &recent}), name)
+	}
+	assert.False(t, c.ForType("AWS::EC2::ClientVpnEndpoint").ShouldInclude(ResourceValue{Name: aws.String("prod-vpn")}))
 }
