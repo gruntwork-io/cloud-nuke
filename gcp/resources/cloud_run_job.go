@@ -109,6 +109,9 @@ func listCloudRunJobs(ctx context.Context, client CloudRunJobsAPI, scope resourc
 
 		jobs, listErr := client.ListJobs(ctx, scope.ProjectID, location)
 		if listErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			logging.Debugf("Could not list Cloud Run jobs in %s: %v", location, listErr)
 			refused = append(refused, location)
 			lastErr = listErr

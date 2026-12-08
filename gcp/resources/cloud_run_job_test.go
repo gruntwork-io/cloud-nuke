@@ -20,6 +20,7 @@ type fakeCloudRunJobs struct {
 
 	jobs      map[string][]CloudRunJob
 	refuse    map[string]error
+	onList    func(location string) error
 	deleteErr error
 
 	asked   []string
@@ -35,6 +36,11 @@ func (f *fakeCloudRunJobs) ListLocations(ctx context.Context, projectID string) 
 
 func (f *fakeCloudRunJobs) ListJobs(ctx context.Context, projectID, location string) ([]CloudRunJob, error) {
 	f.asked = append(f.asked, location)
+	if f.onList != nil {
+		if err := f.onList(location); err != nil {
+			return nil, err
+		}
+	}
 	if err, refused := f.refuse[location]; refused {
 		return nil, err
 	}
@@ -272,6 +278,33 @@ func TestListCloudRunJobsStopsOnCancellation(t *testing.T) {
 		resource.Scope{ProjectID: "p"}, config.ResourceType{}, GcpConfig{ProjectID: "p"})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Empty(t, client.asked)
+}
+
+func TestListCloudRunJobsReturnsCancellationOnFinalRegion(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := &fakeCloudRunJobs{
+		locations: []string{"us-central1", "europe-west4"},
+		jobs: map[string][]CloudRunJob{
+			"us-central1": {jobIn("us-central1", "one")},
+		},
+		onList: func(location string) error {
+			if location == "europe-west4" {
+				cancel()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+
+	identifiers, err := listCloudRunJobs(ctx, client,
+		resource.Scope{ProjectID: "p"}, config.ResourceType{}, GcpConfig{ProjectID: "p"})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, identifiers)
+	assert.Equal(t, []string{"us-central1", "europe-west4"}, client.asked)
 }
 
 func TestNukeCloudRunJobDeletesByFullName(t *testing.T) {
