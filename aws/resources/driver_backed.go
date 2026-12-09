@@ -304,7 +304,8 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			return r.GetAndSetResourceConfig(c)
 		}
 	}
-	return NewAwsResource(&resource.Resource[*clouddriver.Client]{
+	covers := append(append([]string{driverType}, o.alsoList...), o.also...)
+	return &driverResource{covers: covers, AwsResourceAdapter: &AwsResourceAdapter[*clouddriver.Client]{Resource: &resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
 		BatchSize:      min(r.MaxBatchSize(), 100),
@@ -430,8 +431,18 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			return keep, nil
 		},
 		Nuker: o.nuker(&known, driverType),
-	})
+	}}}
 }
+
+// driverResource is a resource type DriverBacked made, with the driver types it lists or deletes.
+type driverResource struct {
+	*AwsResourceAdapter[*clouddriver.Client]
+	covers []string
+}
+
+// DriverTypes are the driver types the resource type lists, or deletes along with what it lists,
+// which no generic resource type takes as well.
+func (d *driverResource) DriverTypes() []string { return d.covers }
 
 // name is what the config's names_regex matches for one: the value of the tag o names, if o names
 // one; else its name; else, for a type with no name of its own, its identifier, as cloud-nuke's own
@@ -657,16 +668,17 @@ func defaultVPCsIn(ctx context.Context, d *clouddriver.Client, region string) (m
 // driver-backed one of driverType for any other run, as a defaults-aws run on security groups revokes
 // a default group's rules where any other run deletes groups through the driver.
 func NativeWhen(r AwsResource, use func(config.Config) bool, driverType string, opts ...DriverBackedOption) AwsResource {
-	d := DriverBacked(r, driverType, opts...)
-	if d == r {
+	d, ok := DriverBacked(r, driverType, opts...).(*driverResource)
+	if !ok {
 		return r
 	}
 	return &nativeWhen{native: r, driver: d, use: use, chosen: d}
 }
 
 type nativeWhen struct {
-	native, driver, chosen AwsResource
-	use                    func(config.Config) bool
+	native, chosen AwsResource
+	driver         *driverResource
+	use            func(config.Config) bool
 }
 
 func (n *nativeWhen) Init(cfg aws.Config) {
@@ -674,6 +686,7 @@ func (n *nativeWhen) Init(cfg aws.Config) {
 	n.driver.Init(cfg)
 }
 func (n *nativeWhen) ResourceName() string              { return n.native.ResourceName() }
+func (n *nativeWhen) DriverTypes() []string             { return n.driver.DriverTypes() }
 func (n *nativeWhen) ResourceIdentifiers() []string     { return n.chosen.ResourceIdentifiers() }
 func (n *nativeWhen) MaxBatchSize() int                 { return n.chosen.MaxBatchSize() }
 func (n *nativeWhen) IsNukable(id string) (bool, error) { return n.chosen.IsNukable(id) }

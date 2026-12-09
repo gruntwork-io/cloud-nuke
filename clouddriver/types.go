@@ -3,6 +3,7 @@ package clouddriver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -30,7 +31,9 @@ func (d *Client) Types(ctx context.Context) ([]Type, error) {
 		var result struct {
 			Types []Type `json:"types"`
 		}
-		d.typesErr = d.call(ctx, "types", map[string]any{}, &result)
+		if err := d.call(ctx, "types", map[string]any{}, &result); err != nil {
+			d.typesErr = fmt.Errorf("asking the cloud driver for its types: %w", err)
+		}
 		d.types = result.Types
 	})
 	return d.types, d.typesErr
@@ -109,6 +112,15 @@ func Generic(types []Type, covered map[string]bool, taken func(resourceType, con
 		out = append(out, t)
 	}
 	return out
+}
+
+// ConfigKeys are the config keys of types, as Names gives them.
+func ConfigKeys(types []Type) []string {
+	keys := make([]string, len(types))
+	for i, t := range types {
+		_, keys[i] = t.Names()
+	}
+	return keys
 }
 
 // typesCache holds a client's answer to types.

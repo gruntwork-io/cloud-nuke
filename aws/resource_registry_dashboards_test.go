@@ -11,10 +11,10 @@ import (
 // and once for the account through the driver, so a run's regions decide them only without a driver.
 func TestDashboardsAreListedWhereEachPathListsThem(t *testing.T) {
 	where := func() (global, regional []string) {
-		for _, r := range getRegisteredGlobalResources() {
+		for _, r := range globalResources() {
 			global = append(global, r.ResourceName())
 		}
-		for _, r := range getRegisteredRegionalResources() {
+		for _, r := range regionalResources() {
 			regional = append(regional, r.ResourceName())
 		}
 		return global, regional

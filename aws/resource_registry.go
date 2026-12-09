@@ -1,12 +1,16 @@
 package aws
 
 import (
+	"context"
+	"maps"
 	"slices"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gruntwork-io/cloud-nuke/aws/resources"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
+	"github.com/gruntwork-io/cloud-nuke/logging"
 )
 
 // GetAllRegisteredResources - returns a list of all registered resources without initialization.
@@ -30,7 +34,18 @@ func GetAndInitRegisteredResources(session aws.Config, region string) []*resourc
 	return initRegisteredResources(toAwsResourcesPointer(registeredResources), session, region)
 }
 
-// GetRegisteredGlobalResources - returns a list of registered global resources.
+// getRegisteredGlobalResources returns cloud-nuke's own global resource types, then the generic ones.
+func getRegisteredGlobalResources() []resources.AwsResource {
+	return append(globalResources(), genericResources(true)...)
+}
+
+// getRegisteredRegionalResources returns cloud-nuke's own regional resource types, then the generic
+// ones, which come last since no order is known for them: the engine retries what fails.
+func getRegisteredRegionalResources() []resources.AwsResource {
+	return append(regionalResources(), genericResources(false)...)
+}
+
+// globalResources returns cloud-nuke's own global resource types.
 // Note: The order is important for IAM resources due to dependencies:
 // 1. Users (removes itself from groups, detaches its policies)
 // 2. Groups (removes remaining users, detaches its policies)
@@ -38,7 +53,7 @@ func GetAndInitRegisteredResources(session aws.Config, region string) []*resourc
 // 4. Service Linked Roles (special AWS-managed roles)
 // 5. Instance Profiles (any remaining standalone profiles)
 // 6. Policies (now fully detached from all entities)
-func getRegisteredGlobalResources() []resources.AwsResource {
+func globalResources() []resources.AwsResource {
 	global := []resources.AwsResource{
 		resources.DriverBacked(resources.NewCloudfrontDistributions(), "AWS::CloudFront::Distribution", resources.Global(), resources.LiftProtections()),
 		resources.DriverBacked(resources.NewDBGlobalClusters(), "AWS::RDS::GlobalCluster", resources.Global()),
@@ -64,7 +79,7 @@ func getRegisteredGlobalResources() []resources.AwsResource {
 	return global
 }
 
-func getRegisteredRegionalResources() []resources.AwsResource {
+func regionalResources() []resources.AwsResource {
 	// Note: The order is important because it determines the order of nuking resources. Some resources need to
 	// be deleted before others (Dependencies between resources exist). For example, we want to delete all EC2
 	// instances before deleting the VPC.
@@ -209,6 +224,82 @@ func getRegisteredRegionalResources() []resources.AwsResource {
 		}
 	}
 	return regional
+}
+
+// nativeDriverTypes are the driver types that cloud-nuke's own code, not the driver, lists and
+// deletes for one of the types above, which no generic resource type takes as well.
+var nativeDriverTypes = map[string]bool{
+	"AWS::AppRunner::Service":          true,
+	"AWS::EC2::NetworkInterface":       true,
+	"AWS::EC2::PlacementGroup":         true,
+	"AWS::IAM::ServiceLinkedRole":      true,
+	"AWS::KMS::Key":                    true,
+	"AWS::Lambda::LayerVersion":        true,
+	"AWS::Macie::Member":               true,
+	"AWS::Macie::Session":              true,
+	"AWS::OpenSearchService::Domain":   true,
+	"AWS::Route53::TrafficPolicy":      true,
+	"AWS::S3ObjectLambda::AccessPoint": true,
+	"AWS::Scheduler::Schedule":         true,
+	"AWS::SecurityHub::Hub":            true,
+}
+
+// genericResources returns a generic resource type for each generic driver type in the global
+// scope, when global is set, or in regions.
+func genericResources(global bool) []resources.AwsResource {
+	types, err := genericTypes()
+	if err != nil {
+		// genericTypes logged it, and GetAllResources fails the run on it.
+		return nil
+	}
+	var out []resources.AwsResource
+	for _, t := range types {
+		if t.Global() == global {
+			out = append(out, resources.NewGeneric(t))
+		}
+	}
+	return out
+}
+
+// genericTypes are the AWS driver's types that get a resource type of their own: each it lists and
+// deletes that none of cloud-nuke's own types covers. It is none without a driver, and the driver is
+// asked once a run.
+var genericTypes = sync.OnceValues(func() ([]clouddriver.Type, error) {
+	if clouddriver.Path("aws") == "" {
+		return nil, nil
+	}
+	types, err := driverTypes()
+	if err != nil {
+		logging.Warnf("Leaving out the cloud driver's generic resource types: %v", err)
+		return nil, err
+	}
+	return generic(types), nil
+})
+
+// generic picks, of the driver's types, the ones that get a resource type of their own.
+func generic(types []clouddriver.Type) []clouddriver.Type {
+	own := append(globalResources(), regionalResources()...)
+	covered := maps.Clone(nativeDriverTypes)
+	names := map[string]bool{}
+	for _, r := range own {
+		names[r.ResourceName()] = true
+		if d, ok := r.(interface{ DriverTypes() []string }); ok {
+			for _, t := range d.DriverTypes() {
+				covered[t] = true
+			}
+		}
+	}
+	taken := func(name, key string) bool { return names[name] || config.IsField(key) }
+	return clouddriver.Generic(types, covered, taken)
+}
+
+// driverTypes asks the AWS driver for its types, with the credentials the global region's session has.
+func driverTypes() ([]clouddriver.Type, error) {
+	cfg, err := NewSession(GlobalRegion)
+	if err != nil {
+		return nil, err
+	}
+	return resources.DriverTypes(context.Background(), cfg)
 }
 
 func toAwsResourcesPointer(res []resources.AwsResource) []*resources.AwsResource {
