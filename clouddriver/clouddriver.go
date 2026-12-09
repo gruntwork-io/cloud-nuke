@@ -355,22 +355,33 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 		return nil, nil, err
 	}
 	var unread []Scope
+	disabled := map[string][]string{}
 	for _, sc := range result.Scopes {
 		switch {
 		case unreadStatus(sc.Status):
 			unread = append(unread, sc)
 		case sc.Status == "disabled":
-			// The driver lists nothing in a disabled scope. One where the cloud does not offer the type
-			// holds nothing; any other, such as a region where Cloud Control does not serve the type,
-			// may hold resources the run cannot see, so a person is told.
-			if sc.Reason == "notOffered" {
-				logging.Debugf("[cloud driver] %s is not offered in %s", typ, sc.Scope)
-			} else {
-				logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, sc.Scope, sc.Reason)
-			}
+			disabled[sc.Reason] = append(disabled[sc.Reason], sc.Scope)
 		}
 	}
+	for reason, scopes := range disabled {
+		logDisabled(typ, reason, scopes)
+	}
 	return found, unread, nil
+}
+
+// logDisabled says, once for a list, that the driver could not list typ in scopes, for reason. The
+// driver lists nothing in a disabled scope. One where the cloud does not offer the type holds
+// nothing, and one whose Google API is off is skipped quietly, as cloud-nuke's own GCP types skip
+// it. Any other, such as a region where Cloud Control does not serve the type, may hold resources the
+// run cannot see, so a person is told.
+func logDisabled(typ, reason string, scopes []string) {
+	where := strings.Join(scopes, ", ")
+	if reason == "notOffered" || reason == "apiDisabled" {
+		logging.Debugf("[cloud driver] did not list %s in %s (%s)", typ, where, reason)
+		return
+	}
+	logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, where, reason)
 }
 
 // Delete deletes each listed resource, taking along what its delete cascades to, as cloud-nuke means
