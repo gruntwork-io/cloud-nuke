@@ -29,3 +29,49 @@ func TestAnUnknownScopeStatusIsUnread(t *testing.T) {
 	require.False(t, unreadStatus("ok"))
 	require.False(t, unreadStatus("disabled"))
 }
+
+func TestATypesNamesFollowItsCloudsNames(t *testing.T) {
+	for typ, want := range map[string][2]string{
+		"AWS::EC2::ClientVpnEndpoint":                     {"ec2-client-vpn-endpoint", "EC2ClientVpnEndpoint"},
+		"AWS::ApiGatewayV2::VpcLink":                      {"api-gateway-v2-vpc-link", "ApiGatewayV2VpcLink"},
+		"AWS::EC2::VPCEndpointService":                    {"ec2-vpc-endpoint-service", "EC2VPCEndpointService"},
+		"AWS::Route53Resolver::ResolverRule":              {"route53-resolver-resolver-rule", "Route53ResolverResolverRule"},
+		"Alexa::ASK::Skill":                               {"ask-skill", "ASKSkill"},
+		"compute.googleapis.com/Firewall":                 {"gcp-compute-firewall", "GcpComputeFirewall"},
+		"compute.googleapis.com/ForwardingRule":           {"gcp-compute-forwarding-rule", "GcpComputeForwardingRule"},
+		"tagmanager.googleapis.com/Built_in_variable":     {"gcp-tagmanager-built-in-variable", "GcpTagmanagerBuilt_in_variable"},
+		"networkconnectivity.googleapis.com/ServiceClass": {"gcp-networkconnectivity-service-class", "GcpNetworkconnectivityServiceClass"},
+		"example.com/Thing":                               {"", ""},
+		"AWS::EC2":                                        {"", ""},
+	} {
+		name, key := Type{Type: typ}.Names()
+		require.Equal(t, want, [2]string{name, key}, typ)
+	}
+}
+
+// Generic leaves out a type the driver cannot both list and delete, one another type covers, and one
+// whose name or key is taken, by cloud-nuke's own types or by another generic type.
+func TestGenericTakesEachUncoveredTypeTheDriverListsAndDeletes(t *testing.T) {
+	both := []string{"list", "get", "delete"}
+	types := []Type{
+		{Type: "AWS::EC2::ClientVpnEndpoint", Methods: both},
+		{Type: "AWS::EC2::ClientVPNEndpoint", Methods: both},
+		{Type: "AWS::EC2::VPC", Methods: both},
+		{Type: "AWS::Lambda::LayerVersion", Methods: []string{"get", "delete"}},
+		{Type: "AWS::IAM::AccessKey", Methods: []string{"list", "get"}},
+		{Type: "AWS::S3::Bucket", Methods: both},
+		{Type: "AWS::SES::Template", Methods: both},
+		{Type: "AWS::Ses::Template", Methods: both},
+		{Type: "AWS::IoT::Thing", Methods: both},
+		{Type: "AWS::IOT::Thing", Methods: both},
+	}
+	covered := map[string]bool{"AWS::EC2::VPC": true}
+	taken := func(name, key string) bool { return name == "s3-bucket" || key == "SESTemplate" }
+	var got []string
+	for _, typ := range Generic(types, covered, taken) {
+		got = append(got, typ.Type)
+	}
+	// AWS::EC2::ClientVPNEndpoint has the name of the type before it. AWS::SES::Template's key is
+	// taken, so AWS::Ses::Template, of the same name, keeps it. io-t-thing and iot-thing differ.
+	require.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Ses::Template", "AWS::IoT::Thing", "AWS::IOT::Thing"}, got)
+}

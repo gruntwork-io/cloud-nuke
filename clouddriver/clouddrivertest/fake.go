@@ -24,7 +24,19 @@ const (
 	// callsEnv names a file the stand-in appends each delete call to, as the IDs it asked for, one call
 	// per line.
 	callsEnv = "CLOUDDRIVERTEST_DELETE_CALLS"
+	// typesEnv holds the types the stand-in describes, as JSON.
+	typesEnv = "CLOUDDRIVERTEST_TYPES"
 )
+
+// UseTypes has the stand-in Use started describe types when asked for its types.
+func UseTypes(t *testing.T, types []clouddriver.Type) {
+	t.Helper()
+	raw, err := json.Marshal(types)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(typesEnv, string(raw))
+}
 
 // DeleteCalls returns the IDs each delete call asked for so far in the test, one call each, in order.
 func DeleteCalls(t *testing.T) [][]string {
@@ -110,17 +122,22 @@ func serve(resources []clouddriver.Resource) {
 		switch req.Method {
 		case "configure":
 			answer(map[string]any{})
+		case "types":
+			var types []clouddriver.Type
+			_ = json.Unmarshal([]byte(os.Getenv(typesEnv)), &types)
+			answer(map[string]any{"types": types})
 		case "list":
 			var p struct {
-				Type              string   `json:"type"`
-				Scopes            []string `json:"scopes"`
-				IncludeProperties bool     `json:"includeProperties"`
+				Type              string          `json:"type"`
+				Scopes            json.RawMessage `json:"scopes"`
+				IncludeProperties bool            `json:"includeProperties"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			scopes := scopesOf(p.Scopes, resources)
 			n := 0
 			unread := map[string]bool{}
 			for _, r := range resources {
-				if r.Type != p.Type || !slices.Contains(p.Scopes, r.Scope) {
+				if r.Type != p.Type || !slices.Contains(scopes, r.Scope) {
 					continue
 				}
 				if strings.HasSuffix(r.ID, "/unreadable") {
@@ -134,15 +151,15 @@ func serve(resources []clouddriver.Resource) {
 				}
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"requestId": req.ID, "resource": r}})
 			}
-			var scopes []any
-			for _, sc := range p.Scopes {
+			var statuses []any
+			for _, sc := range scopes {
 				if unread[sc] {
-					scopes = append(scopes, map[string]any{"scope": sc, "status": "unknown", "error": map[string]any{"kind": "accessDenied", "message": "not authorized to list " + sc}})
+					statuses = append(statuses, map[string]any{"scope": sc, "status": "unknown", "error": map[string]any{"kind": "accessDenied", "message": "not authorized to list " + sc}})
 					continue
 				}
-				scopes = append(scopes, map[string]any{"scope": sc, "status": "ok"})
+				statuses = append(statuses, map[string]any{"scope": sc, "status": "ok"})
 			}
-			answer(map[string]any{"count": n, "scopes": scopes})
+			answer(map[string]any{"count": n, "scopes": statuses})
 		case "delete":
 			var p struct {
 				IDs             []json.RawMessage `json:"ids"`
@@ -244,6 +261,21 @@ func serve(resources []clouddriver.Resource) {
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unknown method " + req.Method}})
 		}
 	}
+}
+
+// scopesOf reads a list's scopes: the names it gives, or, for "all", the scope of each resource the
+// stand-in holds.
+func scopesOf(raw json.RawMessage, resources []clouddriver.Resource) []string {
+	var scopes []string
+	if json.Unmarshal(raw, &scopes) == nil {
+		return scopes
+	}
+	for _, r := range resources {
+		if !slices.Contains(scopes, r.Scope) {
+			scopes = append(scopes, r.Scope)
+		}
+	}
+	return scopes
 }
 
 // expectation is what a tool expects of a resource it changes.

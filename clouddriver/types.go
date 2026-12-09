@@ -1,0 +1,119 @@
+package clouddriver
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/gruntwork-io/cloud-nuke/logging"
+)
+
+// Type is one resource type the driver describes.
+type Type struct {
+	// Type is the driver's name for it, such as AWS::EC2::VPC or compute.googleapis.com/Network.
+	Type string `json:"type"`
+	// ScopeKinds are the kinds of scope its resources live in: global, region or zone.
+	ScopeKinds []string `json:"scopeKinds"`
+	Methods    []string `json:"methods"`
+	// Sources holds, by field, such as createdAt, where its resources get that field; a field left
+	// out is one the type never reports.
+	Sources map[string]json.RawMessage `json:"sources"`
+}
+
+// Types describes every type the driver knows. The driver's types do not change while it runs, so
+// it is asked once.
+func (d *Client) Types(ctx context.Context) ([]Type, error) {
+	d.typesOnce.Do(func() {
+		var result struct {
+			Types []Type `json:"types"`
+		}
+		d.typesErr = d.call(ctx, "types", map[string]any{}, &result)
+		d.types = result.Types
+	})
+	return d.types, d.typesErr
+}
+
+// ListsAndDeletes reports whether the driver can both list t's resources and delete them.
+func (t Type) ListsAndDeletes() bool {
+	return slices.Contains(t.Methods, "list") && slices.Contains(t.Methods, "delete")
+}
+
+// Dated reports whether t's resources report when they were made.
+func (t Type) Dated() bool {
+	_, ok := t.Sources["createdAt"]
+	return ok
+}
+
+// Global reports whether t's resources live only in the driver's global scope.
+func (t Type) Global() bool { return len(t.ScopeKinds) == 1 && t.ScopeKinds[0] == "global" }
+
+// Names are cloud-nuke's names for t as a resource type of its own: its --resource-type and its
+// config key. AWS::EC2::ClientVpnEndpoint is ec2-client-vpn-endpoint and EC2ClientVpnEndpoint;
+// compute.googleapis.com/Firewall is gcp-compute-firewall and GcpComputeFirewall. A name in
+// neither shape gives "", "".
+func (t Type) Names() (resourceType, configKey string) {
+	if parts := strings.Split(t.Type, "::"); len(parts) == 3 {
+		return kebab(parts[1]) + "-" + kebab(parts[2]), parts[1] + parts[2]
+	}
+	host, kind, ok := strings.Cut(t.Type, "/")
+	service, _, _ := strings.Cut(host, ".")
+	if !ok || service == "" || kind == "" || !strings.HasSuffix(host, ".googleapis.com") {
+		return "", ""
+	}
+	title := []rune(service)
+	title[0] = unicode.ToUpper(title[0])
+	return "gcp-" + kebab(service) + "-" + kebab(kind), "Gcp" + string(title) + kind
+}
+
+// kebab writes a CamelCase word in lower case, a hyphen before each word it holds: ClientVpnEndpoint
+// is client-vpn-endpoint, VPCEndpoint is vpc-endpoint and ApiGatewayV2 is api-gateway-v2.
+func kebab(s string) string {
+	r := []rune(strings.ReplaceAll(s, "_", "-"))
+	var b strings.Builder
+	for i, c := range r {
+		if i > 0 && unicode.IsUpper(c) {
+			prev := r[i-1]
+			endsAcronym := unicode.IsUpper(prev) && i+1 < len(r) && unicode.IsLower(r[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || endsAcronym {
+				b.WriteByte('-')
+			}
+		}
+		b.WriteRune(unicode.ToLower(c))
+	}
+	return b.String()
+}
+
+// Generic picks the types that become cloud-nuke resource types of their own: each the driver
+// lists and deletes that covered does not hold. A type whose name or config key another type
+// already has, as taken reports for cloud-nuke's own types, is left out with a warning.
+func Generic(types []Type, covered map[string]bool, taken func(resourceType, configKey string) bool) []Type {
+	seen := map[string]bool{}
+	var out []Type
+	for _, t := range types {
+		if !t.ListsAndDeletes() || covered[t.Type] {
+			continue
+		}
+		name, key := t.Names()
+		if name == "" {
+			logging.Warnf("[cloud driver] leaving out %s: cloud-nuke cannot name a type of that shape", t.Type)
+			continue
+		}
+		if taken(name, key) || seen[name] || seen[key] {
+			logging.Warnf("[cloud driver] leaving out %s: another type already has its name %s or config key %s", t.Type, name, key)
+			continue
+		}
+		seen[name], seen[key] = true, true
+		out = append(out, t)
+	}
+	return out
+}
+
+// typesCache holds a client's answer to types.
+type typesCache struct {
+	typesOnce sync.Once
+	types     []Type
+	typesErr  error
+}

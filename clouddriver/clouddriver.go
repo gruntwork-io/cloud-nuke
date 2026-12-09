@@ -107,10 +107,10 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Kind + ": " + e.Message }
 
-// ErrorCode is the AWS error code cloud-nuke's error checks, such as util.IsWarningError, read from
-// e: the cloud's own code, except for a dependency or a throttle, which the driver may tell from a
-// message whose code says neither. Those read as AWS's codes for them, so a delete that fails for a
-// dependency still warns, and a throttle still pauses the run, as in cloud-nuke's own code.
+// ErrorCode is the code cloud-nuke's error checks, such as util.IsWarningError, read from e on any
+// cloud: the cloud's own code, except for a dependency or a throttle, which the driver may tell from
+// a message whose code says neither. Those read as AWS's codes for them, the ones the checks know,
+// so a delete that fails for a dependency still warns, and a throttle still pauses the run.
 func (e *Error) ErrorCode() string {
 	switch e.Kind {
 	case "dependencyViolation":
@@ -128,13 +128,15 @@ func (e *Error) ErrorCode() string {
 func (e *Error) ErrorMessage() string          { return e.Message }
 func (e *Error) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 
-// Client is one running driver, configured for one target, such as one AWS account. It is safe for
-// concurrent use.
+// Client is one running driver, configured for one target: an AWS account or a Google Cloud project.
+// It is safe for concurrent use.
 type Client struct {
 	in io.WriteCloser
 	// writing serializes requests on in. It is never held with mu, so a write that waits for the
 	// driver to read its input never stops read from taking the driver's answers.
 	writing sync.Mutex
+
+	typesCache
 
 	mu      sync.Mutex
 	next    int
@@ -333,7 +335,7 @@ func (d *Client) forget(id int) {
 	delete(d.items, id)
 }
 
-// List lists typ in scopes, region names on AWS, or "all", with each resource's properties when
+// List lists typ in scopes, such as region names, or "all", with each resource's properties when
 // includeProperties is set. It returns every resource read, and the scopes the driver could not read, which
 // hold resources the run cannot see.
 func (d *Client) List(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
