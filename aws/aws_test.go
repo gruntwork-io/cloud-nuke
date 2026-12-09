@@ -1,9 +1,11 @@
 package aws
 
 import (
+	"context"
 	"os"
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/telemetry"
 	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/assert"
@@ -155,4 +157,11 @@ func TestGetTargetRegions(t *testing.T) {
 		assert.Equal(t, outputRegions, testCase.outputRegions)
 		assert.NotEqual(t, err, nil)
 	}
+}
+
+// A config section no resource type of the run reads fails the run before anything is scanned.
+func TestGetAllResources_RefusesASectionNoTypeReads(t *testing.T) {
+	cfg := config.Config{Generic: map[string]*config.ResourceType{"EC2ClientVpnEndpont": {}}}
+	_, err := GetAllResources(context.Background(), &Query{}, cfg, nil)
+	assert.ErrorContains(t, err, "EC2ClientVpnEndpont")
 }

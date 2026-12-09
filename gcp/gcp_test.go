@@ -1,8 +1,10 @@
 package gcp
 
 import (
+	"context"
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -49,4 +51,11 @@ func TestIsNukeable_ExcludeOverridesAll(t *testing.T) {
 	// "all" includes everything, but exclude still takes precedence
 	assert.False(t, IsNukeable("Excluded", []string{"all"}, []string{"Excluded"}))
 	assert.True(t, IsNukeable("Included", []string{"all"}, []string{"Excluded"}))
+}
+
+// A config section no resource type of the run reads fails the run before anything is scanned.
+func TestGetAllResources_RefusesASectionNoTypeReads(t *testing.T) {
+	cfg := config.Config{Generic: map[string]*config.ResourceType{"GcpComputeFirewal": {}}}
+	_, err := GetAllResources(context.Background(), &Query{ProjectID: "p"}, cfg, nil)
+	assert.ErrorContains(t, err, "GcpComputeFirewal")
 }

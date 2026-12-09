@@ -29,6 +29,9 @@ func IsNukeable(resourceType string, resourceTypes []string, excludeResourceType
 
 // GetAllResources lists all GCP resources that can be deleted.
 func GetAllResources(ctx context.Context, query *Query, configObj config.Config, collector *reporting.Collector) (*GcpProjectResources, error) {
+	if err := configObj.CheckSections(nil); err != nil {
+		return nil, err
+	}
 	ctx = context.WithValue(ctx, util.ExcludeFirstSeenTagKey, query.ExcludeFirstSeen)
 
 	p := newProvider(query)
