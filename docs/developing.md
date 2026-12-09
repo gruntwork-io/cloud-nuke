@@ -66,6 +66,30 @@ A delete the driver says something still depends on warns, a throttled one pause
 - An Amazon Managed Service for Prometheus workspace is listed whatever its status, where cloud-nuke's own code lists only active ones.
 - A Route 53 hosted zone is reported by its zone ID, such as `Z0123456789`, where cloud-nuke's own code reports `/hostedzone/Z0123456789|example.com.`.
 
+### Generic Types
+
+With a driver set, every other type the driver can both list and delete becomes a cloud-nuke resource type of its own, built from the driver's `types` answer when the run starts. No code is written per type. `CLOUD_NUKE_DRIVER_GCP` does the same for a Google Cloud project, beside cloud-nuke's seven GCP types.
+
+```bash
+CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go aws --list-resource-types
+CLOUD_NUKE_DRIVER_GCP=/path/to/cloud-driver-gcp go run main.go inspect-gcp --project-id my-project --resource-type gcp-compute-firewall
+```
+
+A generic type's name comes from the driver's type name:
+
+| Driver type | `--resource-type` | Config key |
+|---|---|---|
+| `AWS::EC2::ClientVpnEndpoint` | `ec2-client-vpn-endpoint` | `EC2ClientVpnEndpoint` |
+| `compute.googleapis.com/Firewall` | `gcp-compute-firewall` | `GcpComputeFirewall` |
+
+Its config section has the fields every section has. `names_regex` matches the driver's name for a resource, or its identifier when the type has no name, and tag and time filters match the driver's tags and creation time. A type whose resources report no creation time never matches a time filter, so `--older-than` deletes none of it. A resource the driver says cannot be deleted is left out; one it reports deletable that the cloud refuses, such as an AWS-owned SSM document, fails its delete.
+
+A type that lives in no region is listed once, in the global scope, and every other type in each region. Generic types run after cloud-nuke's own types in no set order, so a delete that fails because something still depends on the resource is left to the engine's retries.
+
+A driver type gets no generic type when a cloud-nuke type already covers it: one a driver-backed type lists, or deletes along with what it lists, such as a VPC's gateway attachments, or one that cloud-nuke's own code deletes, listed in `nativeDriverTypes` in each cloud's registry. A type whose name or config key another type already has is left out with a warning.
+
+The config file loads a section that no field of `config.Config` names, and a run refuses any such section that none of its resource types reads, so a misspelled key still fails. `gcp --list-resource-types` shows only cloud-nuke's own GCP types, since the driver needs a project before it describes its types.
+
 ## Formatting
 
 Every source file should be formatted with `go fmt`.
