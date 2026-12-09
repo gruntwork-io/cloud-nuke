@@ -8,6 +8,7 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/gcp/resources"
 	"github.com/gruntwork-io/cloud-nuke/logging"
 	"github.com/gruntwork-io/cloud-nuke/resource"
+	"github.com/gruntwork-io/cloud-nuke/util"
 )
 
 // provider adapts GCP to the provider-neutral engine in the resource package.
@@ -39,10 +40,17 @@ func (p *provider) Prepare(ctx context.Context, target resource.Target) (context
 		ExcludeLocations: p.excludeLocations,
 	}
 
+	generic, err := genericResources(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
 	registered := GetAndInitRegisteredResources(cfg)
-	nukeable := make([]resource.NukeableResource, len(registered))
+	nukeable := make([]resource.NukeableResource, 0, len(registered)+len(generic))
 	for i := range registered {
-		nukeable[i] = *registered[i]
+		nukeable = append(nukeable, *registered[i])
+	}
+	for _, r := range generic {
+		nukeable = append(nukeable, r)
 	}
 	return ctx, nukeable, nil
 }
@@ -74,9 +82,10 @@ func (p *provider) SkipListError(err error, resourceType string, explicitlyReque
 	return isServiceDisabledError(err) && !explicitlyRequested
 }
 
-// IsThrottle reports whether the error is a GCP quota or rate limit.
+// IsThrottle reports whether the error is a GCP quota or rate limit, as a GCP client or the cloud
+// driver reports one.
 func (p *provider) IsThrottle(err error) bool {
-	return isQuotaExhaustedError(err)
+	return isQuotaExhaustedError(err) || util.IsThrottlingError(err)
 }
 
 // explicitlyRequested reports whether the user named this resource type.

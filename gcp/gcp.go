@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/reporting"
 	"github.com/gruntwork-io/cloud-nuke/resource"
@@ -29,7 +30,11 @@ func IsNukeable(resourceType string, resourceTypes []string, excludeResourceType
 
 // GetAllResources lists all GCP resources that can be deleted.
 func GetAllResources(ctx context.Context, query *Query, configObj config.Config, collector *reporting.Collector) (*GcpProjectResources, error) {
-	if err := configObj.CheckSections(nil); err != nil {
+	generic, err := genericTypes(query.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	if err := configObj.CheckSections(clouddriver.ConfigKeys(generic)); err != nil {
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, util.ExcludeFirstSeenTagKey, query.ExcludeFirstSeen)
