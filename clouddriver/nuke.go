@@ -28,12 +28,17 @@ func (ids *IDs) Put(ident string, r Resource) {
 }
 
 // Listed is the resource the run reports as ident.
-func (ids *IDs) Listed(ident string) Resource { return ids.get(ident) }
+func (ids *IDs) Listed(ident string) Resource {
+	r, _ := ids.get(ident)
+	return r
+}
 
-func (ids *IDs) get(ident string) Resource {
+// get is the resource the run reports as ident, and whether a list recorded one.
+func (ids *IDs) get(ident string) (Resource, bool) {
 	ids.mu.Lock()
 	defer ids.mu.Unlock()
-	return ids.m[ident]
+	r, ok := ids.m[ident]
+	return r, ok
 }
 
 // Nuker deletes what the run reports as each identifier through the driver, in calls that allow
@@ -44,11 +49,17 @@ func (ids *IDs) get(ident string) Resource {
 // cloud keeps restorable for a while, counts as deleted.
 func (ids *IDs) Nuker(lift bool, order ...string) resource.NukerFunc[*Client] {
 	return resource.BulkResultDeleter(func(ctx context.Context, c *Client, idents []string) []resource.NukeResult {
-		listed := make([]Resource, len(idents))
+		var listed []Resource
 		driverIDs := make([]string, len(idents))
+		unlisted := make([]bool, len(idents))
 		for i, ident := range idents {
-			listed[i] = ids.get(ident)
-			driverIDs[i] = listed[i].ID
+			r, ok := ids.get(ident)
+			if !ok {
+				unlisted[i] = true
+				continue
+			}
+			listed = append(listed, r)
+			driverIDs[i] = r.ID
 		}
 		types := slices.Clone(order)
 		for _, r := range listed {
@@ -84,6 +95,8 @@ func (ids *IDs) Nuker(lift bool, order ...string) resource.NukerFunc[*Client] {
 			o, ok := byID[driverIDs[i]]
 			err := failed[driverIDs[i]]
 			switch {
+			case unlisted[i]:
+				results[i].Error = fmt.Errorf("%s was not listed, so it is not deleted", ident)
 			case err != nil:
 				results[i].Error = err
 			case !ok:
