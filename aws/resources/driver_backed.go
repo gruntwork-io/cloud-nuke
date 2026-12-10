@@ -291,10 +291,6 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 	for _, opt := range opts {
 		opt(&o)
 	}
-	noTime := false
-	if a, ok := r.(interface{ ReportsNoCreationTime() bool }); ok {
-		noTime = a.ReportsNoCreationTime()
-	}
 	var known clouddriver.IDs
 	defaultOnly := false
 	configGetter := r.GetAndSetResourceConfig
@@ -308,9 +304,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 	return &driverResource{covers: covers, AwsResourceAdapter: &AwsResourceAdapter[*clouddriver.Client]{Resource: &resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
-		BatchSize:      min(r.MaxBatchSize(), 100),
-		NoCreationTime: noTime,
-		FirstSeenTag:   o.firstSeen,
+		BatchSize: min(r.MaxBatchSize(), 100),
 		InitClient: WrapAwsInitClient(func(res *resource.Resource[*clouddriver.Client], cfg aws.Config) {
 			res.Scope.Region = cfg.Region
 			if o.global {
@@ -681,9 +675,18 @@ type nativeWhen struct {
 	use            func(config.Config) bool
 }
 
-func (n *nativeWhen) Init(cfg aws.Config) {
-	n.native.Init(cfg)
-	n.driver.Init(cfg)
+func (n *nativeWhen) Init(cfg aws.Config, accountID string) {
+	n.native.Init(cfg, accountID)
+	n.driver.Init(cfg, accountID)
+}
+
+// UndatedCount is what the chosen resource's last listing left out only because a time filter could
+// not read the age, so the scan warns about it as it does for cloud-nuke's own code.
+func (n *nativeWhen) UndatedCount() int {
+	if r, ok := n.chosen.(interface{ UndatedCount() int }); ok {
+		return r.UndatedCount()
+	}
+	return 0
 }
 func (n *nativeWhen) ResourceName() string              { return n.native.ResourceName() }
 func (n *nativeWhen) DriverTypes() []string             { return n.driver.DriverTypes() }

@@ -30,7 +30,6 @@ func NewGeneric(t clouddriver.Type) AwsResource {
 	name, key := t.Names()
 	base := NewAwsResource(&resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: name,
-		NoCreationTime:   !t.Dated(),
 		ConfigGetter:     func(c config.Config) config.ResourceType { return c.Section(key) },
 	})
 	opts := []DriverBackedOption{SkipUndeletable()}

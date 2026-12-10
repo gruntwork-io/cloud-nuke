@@ -24,7 +24,6 @@ func NewGeneric(t clouddriver.Type) GcpResource {
 	}
 	return NewGcpResourceWithLocationScope(&resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: name,
-		NoCreationTime:   !t.Dated(),
 		InitClient: WrapGcpInitClient(func(r *resource.Resource[*clouddriver.Client], cfg GcpConfig) {
 			r.Scope.ProjectID = cfg.ProjectID
 			filter = cfg

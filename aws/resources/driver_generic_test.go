@@ -33,7 +33,7 @@ func genericOf(t *testing.T, types []clouddriver.Type, resources []clouddriver.R
 	require.NoError(t, err)
 	require.Equal(t, types, described)
 	r := NewGeneric(described[0])
-	r.Init(aws.Config{Region: "us-east-1"})
+	r.Init(aws.Config{Region: "us-east-1"}, account)
 	return r
 }
 
@@ -75,16 +75,23 @@ func TestAGenericTypeListsFiltersAndDeletesThroughTheDriver(t *testing.T) {
 	require.Equal(t, []string{id("old")}, clouddrivertest.Deleted(t))
 }
 
-// A type that lives in no region is listed once, in the driver's global scope, and one whose
-// resources report no creation time says so, so a time filter warns that it can never match.
+// A type that lives in no region is listed once, in the driver's global scope, and a time filter
+// leaves out and counts a resource that reports no creation time, so the scan warns about it.
 func TestAGlobalUndatedGenericTypeListsTheGlobalScope(t *testing.T) {
 	const typ = "AWS::Route53::KeySigningKey"
 	r := genericOf(t, []clouddriver.Type{{Type: typ, ScopeKinds: []string{"global"}, Methods: []string{"list", "delete"}}}, []clouddriver.Resource{
 		{ID: "aws/" + typ + "/global/Z1|ksk", Type: typ, Scope: "global", Name: "ksk", Tags: map[string]string{}, Deletable: true},
 	})
 	require.Equal(t, "route53-key-signing-key", r.ResourceName())
-	require.True(t, r.(interface{ ReportsNoCreationTime() bool }).ReportsNoCreationTime())
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"Z1|ksk"}, ids)
+
+	cutoff := time.Now().Add(-time.Hour)
+	_, key := clouddriver.Type{Type: typ}.Names()
+	timeFiltered := config.Config{Generic: map[string]*config.ResourceType{key: {ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}}}
+	ids, err = r.GetAndSetIdentifiers(context.Background(), timeFiltered)
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Equal(t, 1, r.(interface{ UndatedCount() int }).UndatedCount())
 }

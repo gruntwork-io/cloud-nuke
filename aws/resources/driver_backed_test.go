@@ -40,7 +40,7 @@ func driverBacked(t *testing.T, resources []clouddriver.Resource, r AwsResource,
 	driverAccount = func(context.Context, aws.Config) (string, error) { return account, nil }
 	t.Cleanup(func() { driverAccount = accountOf })
 	d := DriverBacked(r, driverType, opts...)
-	d.Init(aws.Config{Region: "us-east-1"})
+	d.Init(aws.Config{Region: "us-east-1"}, account)
 	return d
 }
 
@@ -109,6 +109,24 @@ func TestADriverBackedTypeFiltersOnTheDriversCreationTime(t *testing.T) {
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{"old"}, ids)
+	require.Equal(t, 1, r.(interface{ UndatedCount() int }).UndatedCount(), "the undated one is counted, so the scan warns")
+}
+
+// A type NativeWhen wraps passes on what a time filter left out of the chosen resource, so the scan
+// warns about it as it does for cloud-nuke's own code.
+func TestNativeWhenCountsWhatATimeFilterLeftOut(t *testing.T) {
+	const typ = "AWS::RDS::DBParameterGroup"
+	// driverBacked starts the stand-in driver the wrapped type then lists through.
+	driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/app", Type: typ, Scope: "us-east-1", Name: "app", Tags: map[string]string{}, Deletable: true},
+	}, NewRdsParameterGroup(), typ)
+	r := NativeWhen(NewRdsParameterGroup(), func(config.Config) bool { return false }, typ)
+	r.Init(aws.Config{Region: "us-east-1"}, "")
+	cutoff := time.Now().Add(-time.Hour)
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{RDSParameterGroup: config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}})
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Equal(t, 1, r.(interface{ UndatedCount() int }).UndatedCount())
 }
 
 func TestADriverBackedTypeFailsWhenTheDriverCouldNotReadItsRegion(t *testing.T) {
@@ -213,14 +231,6 @@ func TestAGlobalDriverBackedTypeListsTheGlobalScope(t *testing.T) {
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"c-1"}, ids)
-}
-
-func TestADriverBackedTypeKeepsItsNoCreationTimeWarning(t *testing.T) {
-	type ager interface{ ReportsNoCreationTime() bool }
-	r := driverBacked(t, nil, NewRdsParameterGroup(), "AWS::RDS::DBParameterGroup")
-	require.True(t, r.(ager).ReportsNoCreationTime())
-	r = driverBacked(t, nil, NewCloudFormationStacks(), "AWS::CloudFormation::Stack", IdentifyByName())
-	require.False(t, r.(ager).ReportsNoCreationTime())
 }
 
 func TestWithoutADriverATypeRunsCloudNukesOwnCode(t *testing.T) {
