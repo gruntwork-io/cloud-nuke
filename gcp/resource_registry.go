@@ -1,6 +1,11 @@
 package gcp
 
 import (
+	"context"
+	"time"
+
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
+	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/gcp/resources"
 )
 
@@ -19,6 +24,64 @@ func getRegisteredResources() []GcpResource {
 		resources.NewCloudSQLInstances(),
 		resources.NewCloudRunServices(),
 	}
+}
+
+// nativeDriverTypes are the GCP cloud driver's types that the types above list and delete, which no
+// generic resource type takes as well.
+var nativeDriverTypes = map[string]bool{
+	"artifactregistry.googleapis.com/Repository": true,
+	"cloudfunctions.googleapis.com/Function":     true,
+	"compute.googleapis.com/Instance":            true,
+	"pubsub.googleapis.com/Topic":                true,
+	"run.googleapis.com/Service":                 true,
+	"sqladmin.googleapis.com/Instance":           true,
+	"storage.googleapis.com/Bucket":              true,
+}
+
+// genericResources returns a generic resource type, initialized with cfg, for each generic driver
+// type of cfg's project. They come after the types above, since no order is known for them: a
+// delete that fails on what still depends on it succeeds on a later run.
+func genericResources(cfg resources.GcpConfig) ([]GcpResource, error) {
+	types, err := genericTypes(cfg.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]GcpResource, len(types))
+	for i, t := range types {
+		out[i] = resources.NewGeneric(t)
+		out[i].Init(cfg)
+	}
+	return out, nil
+}
+
+// driverDiscoveryTimeout is how long a run waits for the driver to start and describe its types, so
+// a driver that never answers fails the run rather than hang it.
+const driverDiscoveryTimeout = 2 * time.Minute
+
+// genericTypes are the GCP driver's types that get a resource type of their own in project: each it
+// lists and deletes, whose resources carry labels, that none of cloud-nuke's own types covers. It is
+// none without a driver.
+func genericTypes(projectID string) ([]clouddriver.Type, error) {
+	path := clouddriver.Path("gcp")
+	if path == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), driverDiscoveryTimeout)
+	defer cancel()
+	d, err := clouddriver.Open(ctx, path, projectID)
+	if err != nil {
+		return nil, err
+	}
+	types, err := d.Types(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, r := range getRegisteredResources() {
+		names[r.ResourceName()] = true
+	}
+	taken := func(name, key string) bool { return names[name] || config.IsField(key) }
+	return clouddriver.Generic(types, nativeDriverTypes, taken), nil
 }
 
 // GetAllRegisteredResources returns pointers to all registered GCP resources

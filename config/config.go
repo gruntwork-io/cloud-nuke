@@ -1,10 +1,14 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -167,14 +171,61 @@ type Config struct {
 	ComputeInstance     ResourceType `yaml:"ComputeInstance"`
 	GcpCloudSQLInstance ResourceType `yaml:"GcpCloudSQLInstance"`
 	GcpCloudRunService  ResourceType `yaml:"GcpCloudRunService"`
+
+	// Generic holds, by key, each section the file has that no field above names: those of the
+	// resource types a run builds from a cloud driver. A run refuses one no type reads (CheckSections).
+	Generic map[string]*ResourceType `yaml:",inline"`
+	// genericDefault is the section of a generic type the file has none for, holding the run's flags.
+	genericDefault ResourceType
 }
+
+// Section is the config section of the generic resource type whose key is key.
+func (c Config) Section(key string) ResourceType {
+	if s, ok := c.Generic[key]; ok {
+		return *s
+	}
+	return c.genericDefault
+}
+
+// CheckSections fails when the file has a section that no field of Config holds and that none of
+// generic, the keys of the run's generic resource types, names, as a misspelled key is.
+func (c Config) CheckSections(generic []string) error {
+	var unread []string
+	for key := range c.Generic {
+		if !slices.Contains(generic, key) {
+			unread = append(unread, key)
+		}
+	}
+	if len(unread) == 0 {
+		return nil
+	}
+	slices.Sort(unread)
+	return fmt.Errorf("the config has sections no resource type in this run reads: %s", strings.Join(unread, ", "))
+}
+
+// fieldKeys holds the key of each section a field of Config names.
+var fieldKeys = sync.OnceValue(func() map[string]bool {
+	keys := map[string]bool{}
+	t := reflect.TypeFor[Config]()
+	for i := range t.NumField() {
+		if key, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ","); key != "" {
+			keys[key] = true
+		}
+	}
+	return keys
+})
+
+// IsField reports whether key names a section a field of Config holds, which a generic resource
+// type's key must not, or the type would never read its own section.
+func IsField(key string) bool { return fieldKeys()[key] }
 
 // allResourceTypes returns pointers to the embedded ResourceType for every
 // resource field in Config. This replaces the old reflection-based approach
 // with a type-safe enumeration. If you add a new field to Config, add it here
 // too — TestAllResourceTypesComplete will catch any omission.
+// It ends with the generic sections, so a run's flags reach the generic resource types too.
 func (c *Config) allResourceTypes() []*ResourceType {
-	return []*ResourceType{
+	all := []*ResourceType{
 		&c.ACM,
 		&c.ACMPCA,
 		&c.AMI,
@@ -317,6 +368,11 @@ func (c *Config) allResourceTypes() []*ResourceType {
 		&c.GcpCloudSQLInstance,
 		&c.GcpCloudRunService,
 	}
+	all = append(all, &c.genericDefault)
+	for _, s := range c.Generic {
+		all = append(all, s)
+	}
+	return all
 }
 
 // allEC2ResourceTypes returns pointers to the EC2ResourceType fields in Config.
@@ -458,7 +514,8 @@ func (expression *Expression) UnmarshalText(data []byte) error {
 	return nil
 }
 
-// GetConfig - Unmarshall the config file and parse it into a config object.
+// GetConfig - Unmarshall the config file and parse it into a config object. A section no field names
+// goes to Generic, which the run checks against its resource types once it knows them.
 func GetConfig(filePath string) (*Config, error) {
 	var configObj Config
 
@@ -475,6 +532,13 @@ func GetConfig(filePath string) (*Config, error) {
 	err = yaml.UnmarshalStrict(yamlFile, &configObj)
 	if err != nil {
 		return nil, err
+	}
+
+	// A section written with no value, as "EC2ClientVpnEndpoint:", loads as nil; it is an empty one.
+	for key, s := range configObj.Generic {
+		if s == nil {
+			configObj.Generic[key] = &ResourceType{}
+		}
 	}
 
 	return &configObj, nil

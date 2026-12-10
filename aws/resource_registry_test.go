@@ -3,6 +3,7 @@ package aws
 import (
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -67,4 +68,29 @@ func TestRegisteredResources_RegionalContainsExpectedResources(t *testing.T) {
 	assert.Contains(t, names, "ec2")
 	assert.Contains(t, names, "lambda")
 	assert.Contains(t, names, "vpc")
+}
+
+// A driver type gets a generic resource type only when the driver lists and deletes it and none of
+// cloud-nuke's own types covers it: by listing it, deleting it along with what it lists, or deleting
+// it through cloud-nuke's own code. One whose name another type has is left out.
+func TestGenericTypesAreTheDriverTypesNoOwnTypeCovers(t *testing.T) {
+	t.Setenv(clouddriver.EnvVar("aws"), "/bin/true")
+	both := []string{"list", "get", "delete"}
+	var types []clouddriver.Type
+	for _, typ := range []string{
+		"AWS::EC2::ClientVpnEndpoint",
+		"AWS::EC2::VPC",
+		"AWS::ElastiCache::CacheCluster",
+		"AWS::EC2::VPCGatewayAttachment",
+		"AWS::KMS::Key",
+		"AWS::Rds::ParameterGroup",
+		"AWS::Route53::HealthCheck",
+	} {
+		types = append(types, clouddriver.Type{Type: typ, Methods: both, ScopeKinds: []string{"region"}, Taggable: true})
+	}
+	var got []string
+	for _, typ := range generic(types) {
+		got = append(got, typ.Type)
+	}
+	assert.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Route53::HealthCheck"}, got)
 }
