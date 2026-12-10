@@ -153,6 +153,10 @@ type response struct {
 	} `json:"error"`
 }
 
+// handshakeTimeout bounds how long Open waits for a driver to answer configure, so one that never
+// answers cannot hold Open forever.
+var handshakeTimeout = 2 * time.Minute
+
 var (
 	openMu sync.Mutex
 	open   = map[string]*Client{}
@@ -182,11 +186,18 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 	// for some types, are all it needs; the driver refuses anything else for the session.
 	// Update is only for stamping a first-seen tag on a type the driver cannot date.
 	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "update", "delete", "lift"}, "caller": "cloud-nuke"}
-	if err := d.call(ctx, "configure", params, nil); err != nil {
+	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	if err := d.call(handshake, "configure", params, nil); err != nil {
 		// Closing its input stops the driver.
 		_ = d.in.Close()
-		failed[key] = fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
-		return nil, failed[key]
+		err = fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
+		// A configure that ran out of time, the caller's or the handshake's, may work on another try,
+		// so only a failure that does not depend on the time is kept.
+		if handshake.Err() == nil {
+			failed[key] = err
+		}
+		return nil, err
 	}
 	open[key] = d
 	return d, nil
@@ -219,7 +230,9 @@ func start(path string) (*Client, error) {
 	}
 	d := &Client{in: in, pending: map[int]chan response{}, items: map[int][]Resource{}}
 	// The driver's own log is cloud-nuke's debug output, not the user's.
+	logged := make(chan struct{})
 	go func() {
+		defer close(logged)
 		s := bufio.NewScanner(stderr)
 		for s.Scan() {
 			logging.Debugf("[cloud driver] %s", s.Text())
@@ -228,9 +241,14 @@ func start(path string) (*Client, error) {
 		// block on its next write.
 		_, _ = io.Copy(io.Discard, stderr)
 	}()
-	go d.read(out)
-	// The driver exits when its standard input closes, which happens when cloud-nuke exits.
-	go func() { _ = cmd.Wait() }()
+	// The driver exits when its standard input closes, which happens when cloud-nuke exits. Wait
+	// closes the pipes, so it waits until both are read to the end, or it could drop an answer the
+	// driver wrote just before it exited.
+	go func() {
+		d.read(out)
+		<-logged
+		_ = cmd.Wait()
+	}()
 	return d, nil
 }
 
@@ -277,6 +295,10 @@ func (d *Client) read(out io.Reader) {
 		close(ch)
 	}
 	d.mu.Unlock()
+	// If reading stopped at a line too long to scan, the driver is stopped and the rest of its output
+	// is still read, so it never blocks on a write and Wait can return.
+	_ = d.in.Close()
+	_, _ = io.Copy(io.Discard, out)
 }
 
 // call sends one request and waits for its answer, decoding the result into out.
@@ -299,7 +321,10 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 	line, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if err == nil {
 		d.writing.Lock()
-		_, err = d.in.Write(append(line, '\n'))
+		// A request whose caller gave up while it waited to write is not sent.
+		if err = ctx.Err(); err == nil {
+			_, err = d.in.Write(append(line, '\n'))
+		}
 		d.writing.Unlock()
 	}
 	if err != nil {
