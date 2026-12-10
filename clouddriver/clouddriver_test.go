@@ -33,6 +33,13 @@ func TestAnUnknownScopeStatusIsUnread(t *testing.T) {
 func TestATypesNamesFollowItsCloudsNames(t *testing.T) {
 	for typ, want := range map[string][2]string{
 		"AWS::EC2::ClientVpnEndpoint":                     {"ec2-client-vpn-endpoint", "EC2ClientVpnEndpoint"},
+		"AWS::EC2::VPCEndpoint":                           {"ec2-vpc-endpoint", "EC2VPCEndpoint"},
+		"AWS::XRay::Group":                                {"x-ray-group", "XRayGroup"},
+		"AWS::IoT::TopicRule":                             {"iot-topic-rule", "IoTTopicRule"},
+		"AWS::IoTSiteWise::Asset":                         {"iot-site-wise-asset", "IoTSiteWiseAsset"},
+		"AWS::DataSync::LocationFSxLustre":                {"data-sync-location-fsx-lustre", "DataSyncLocationFSxLustre"},
+		"AWS::EC2::IPv4Pool":                              {"ec2-ipv4-pool", "EC2IPv4Pool"},
+		"AWS::QuickSight::OAuthClientApplication":         {"quick-sight-oauth-client-application", "QuickSightOAuthClientApplication"},
 		"AWS::ApiGatewayV2::VpcLink":                      {"api-gateway-v2-vpc-link", "ApiGatewayV2VpcLink"},
 		"AWS::EC2::VPCEndpointService":                    {"ec2-vpc-endpoint-service", "EC2VPCEndpointService"},
 		"AWS::Route53Resolver::ResolverRule":              {"route53-resolver-resolver-rule", "Route53ResolverResolverRule"},
@@ -72,8 +79,9 @@ func TestGenericTakesEachUncoveredTypeTheDriverListsAndDeletes(t *testing.T) {
 		got = append(got, typ.Type)
 	}
 	// AWS::EC2::ClientVPNEndpoint has the name of the type before it. AWS::SES::Template's key is
-	// taken, so AWS::Ses::Template, of the same name, keeps it. io-t-topic-rule and iot-topic-rule differ.
-	require.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Ses::Template", "AWS::IoT::TopicRule", "AWS::IOT::TopicRule"}, got)
+	// taken, so AWS::Ses::Template, of the same name, keeps it. AWS::IOT::TopicRule has the name of
+	// AWS::IoT::TopicRule, iot-topic-rule.
+	require.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Ses::Template", "AWS::IoT::TopicRule"}, got)
 }
 
 // A type whose resources carry no tags is left out, since the exclusion tag cannot protect them.

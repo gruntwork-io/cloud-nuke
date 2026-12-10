@@ -82,6 +82,8 @@ A generic type's name comes from the driver's type name:
 | `AWS::EC2::ClientVpnEndpoint` | `ec2-client-vpn-endpoint` | `EC2ClientVpnEndpoint` |
 | `compute.googleapis.com/Disk` | `gcp-compute-disk` | `GcpComputeDisk` |
 
+A hyphen goes before each word of the name, except in a few AWS spellings that hold a one-letter word, which stay whole: `AWS::IoT::TopicRule` is `iot-topic-rule`, `FSx` is `fsx`, and `OAuth`, `IPv4`, `OTel` and `AuthZ` likewise. The config key keeps the driver's spelling, `IoTTopicRule`.
+
 Its config section has the fields every section has. `names_regex` matches the driver's name for a resource, or its identifier when the type has no name, and tag and time filters match the driver's tags and creation time. A type whose resources report no creation time never matches a time filter, so `--older-than` deletes none of it. A resource the driver says cannot be deleted is left out; one it reports deletable that the cloud refuses, such as an AWS-owned SSM document, fails its delete.
 
 A type that lives in no region is listed once, in the global scope, and every other type in each region. Generic types run after cloud-nuke's own types in no set order, so a delete that fails because something still depends on the resource is left to the engine's retries.

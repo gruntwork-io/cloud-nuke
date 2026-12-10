@@ -67,10 +67,15 @@ func (t Type) Names() (resourceType, configKey string) {
 	return "gcp-" + kebab(service) + "-" + kebab(kind), "Gcp" + string(title) + kind
 }
 
+// spellings rewrites AWS's spellings that hold a one-letter word, so kebab keeps each whole. No
+// splitting rule can: IoT's T joins the word before it and FSx's F the word after.
+var spellings = strings.NewReplacer("IoT", "Iot", "FSx", "Fsx", "OAuth", "Oauth", "IPv", "Ipv", "OTel", "Otel", "AuthZ", "Authz")
+
 // kebab writes a CamelCase word in lower case, a hyphen before each word it holds: ClientVpnEndpoint
-// is client-vpn-endpoint, VPCEndpoint is vpc-endpoint and ApiGatewayV2 is api-gateway-v2.
+// is client-vpn-endpoint, VPCEndpoint is vpc-endpoint, ApiGatewayV2 is api-gateway-v2 and IoTTopicRule
+// is iot-topic-rule.
 func kebab(s string) string {
-	r := []rune(strings.ReplaceAll(s, "_", "-"))
+	r := []rune(strings.ReplaceAll(spellings.Replace(s), "_", "-"))
 	var b strings.Builder
 	for i, c := range r {
 		if i > 0 && unicode.IsUpper(c) {
