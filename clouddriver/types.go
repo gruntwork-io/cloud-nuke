@@ -22,6 +22,8 @@ type Type struct {
 	// Sources holds, by field, such as createdAt, where its resources get that field; a field left
 	// out is one the type never reports.
 	Sources map[string]json.RawMessage `json:"sources"`
+	// Taggable reports whether its resources carry tags, or labels on Google Cloud.
+	Taggable bool `json:"taggable"`
 }
 
 // Types describes every type the driver knows. The driver's types do not change while it runs, so
@@ -49,7 +51,7 @@ func (t Type) Global() bool { return len(t.ScopeKinds) == 1 && t.ScopeKinds[0] =
 
 // Names are cloud-nuke's names for t as a resource type of its own: its --resource-type and its
 // config key. AWS::EC2::ClientVpnEndpoint is ec2-client-vpn-endpoint and EC2ClientVpnEndpoint;
-// compute.googleapis.com/Firewall is gcp-compute-firewall and GcpComputeFirewall. A name in
+// compute.googleapis.com/Disk is gcp-compute-disk and GcpComputeDisk. A name in
 // neither shape gives "", "".
 func (t Type) Names() (resourceType, configKey string) {
 	if parts := strings.Split(t.Type, "::"); len(parts) == 3 {
@@ -84,13 +86,15 @@ func kebab(s string) string {
 }
 
 // Generic picks the types that become cloud-nuke resource types of their own: each the driver
-// lists and deletes that covered does not hold. A type whose name or config key another type
+// lists and deletes, whose resources carry tags, that covered does not hold. A type without tags is
+// left out, since the exclusion tag cannot protect its resources and many such types are parts of
+// another resource, such as a route in a route table. A type whose name or config key another type
 // already has, as taken reports for cloud-nuke's own types, is left out with a warning.
 func Generic(types []Type, covered map[string]bool, taken func(resourceType, configKey string) bool) []Type {
 	seen := map[string]bool{}
 	var out []Type
 	for _, t := range types {
-		if !t.ListsAndDeletes() || covered[t.Type] {
+		if !t.ListsAndDeletes() || !t.Taggable || covered[t.Type] {
 			continue
 		}
 		name, key := t.Names()

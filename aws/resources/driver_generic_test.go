@@ -42,7 +42,7 @@ func TestAGenericTypeListsFiltersAndDeletesThroughTheDriver(t *testing.T) {
 	old, recent := time.Now().Add(-48*time.Hour), time.Now()
 	id := func(name string) string { return "aws/" + typ + "/us-east-1/cvpn-" + name }
 	r := genericOf(t, []clouddriver.Type{{
-		Type: typ, ScopeKinds: []string{"region"}, Methods: []string{"list", "get", "delete"},
+		Type: typ, ScopeKinds: []string{"region"}, Methods: []string{"list", "get", "delete"}, Taggable: true,
 		Sources: map[string]json.RawMessage{"createdAt": json.RawMessage(`{"property":"CreationTime"}`)},
 	}}, []clouddriver.Resource{
 		{ID: id("old"), Type: typ, Scope: "us-east-1", Name: "app-old", CreatedAt: &old, Tags: map[string]string{"team": "a"}, Deletable: true},
@@ -78,14 +78,14 @@ func TestAGenericTypeListsFiltersAndDeletesThroughTheDriver(t *testing.T) {
 // A type that lives in no region is listed once, in the driver's global scope, and a time filter
 // leaves out and counts a resource that reports no creation time, so the scan warns about it.
 func TestAGlobalUndatedGenericTypeListsTheGlobalScope(t *testing.T) {
-	const typ = "AWS::Route53::KeySigningKey"
-	r := genericOf(t, []clouddriver.Type{{Type: typ, ScopeKinds: []string{"global"}, Methods: []string{"list", "delete"}}}, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/global/Z1|ksk", Type: typ, Scope: "global", Name: "ksk", Tags: map[string]string{}, Deletable: true},
+	const typ = "AWS::Route53::HealthCheck"
+	r := genericOf(t, []clouddriver.Type{{Type: typ, ScopeKinds: []string{"global"}, Methods: []string{"list", "delete"}, Taggable: true}}, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/global/hc-1", Type: typ, Scope: "global", Name: "hc", Tags: map[string]string{}, Deletable: true},
 	})
-	require.Equal(t, "route53-key-signing-key", r.ResourceName())
+	require.Equal(t, "route53-health-check", r.ResourceName())
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
-	require.Equal(t, []string{"Z1|ksk"}, ids)
+	require.Equal(t, []string{"hc-1"}, ids)
 
 	cutoff := time.Now().Add(-time.Hour)
 	_, key := clouddriver.Type{Type: typ}.Names()

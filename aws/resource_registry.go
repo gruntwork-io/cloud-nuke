@@ -263,8 +263,8 @@ func genericResources(global bool) []resources.AwsResource {
 }
 
 // genericTypes are the AWS driver's types that get a resource type of their own: each it lists and
-// deletes that none of cloud-nuke's own types covers. It is none without a driver, and the driver is
-// asked once a run.
+// deletes, whose resources carry tags, that none of cloud-nuke's own types covers. It is none
+// without a driver, and the driver is asked once a run.
 var genericTypes = sync.OnceValues(func() ([]clouddriver.Type, error) {
 	if clouddriver.Path("aws") == "" {
 		return nil, nil

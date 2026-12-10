@@ -54,7 +54,8 @@ func genericResources(cfg resources.GcpConfig) ([]GcpResource, error) {
 }
 
 // genericTypes are the GCP driver's types that get a resource type of their own in project: each it
-// lists and deletes that none of cloud-nuke's own types covers. It is none without a driver.
+// lists and deletes, whose resources carry labels, that none of cloud-nuke's own types covers. It is
+// none without a driver.
 func genericTypes(projectID string) ([]clouddriver.Type, error) {
 	path := clouddriver.Path("gcp")
 	if path == "" {

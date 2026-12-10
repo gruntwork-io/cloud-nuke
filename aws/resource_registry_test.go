@@ -84,13 +84,13 @@ func TestGenericTypesAreTheDriverTypesNoOwnTypeCovers(t *testing.T) {
 		"AWS::EC2::VPCGatewayAttachment",
 		"AWS::KMS::Key",
 		"AWS::Rds::ParameterGroup",
-		"AWS::Route53::RecordSetGroup",
+		"AWS::Route53::HealthCheck",
 	} {
-		types = append(types, clouddriver.Type{Type: typ, Methods: both, ScopeKinds: []string{"region"}})
+		types = append(types, clouddriver.Type{Type: typ, Methods: both, ScopeKinds: []string{"region"}, Taggable: true})
 	}
 	var got []string
 	for _, typ := range generic(types) {
 		got = append(got, typ.Type)
 	}
-	assert.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Route53::RecordSetGroup"}, got)
+	assert.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Route53::HealthCheck"}, got)
 }

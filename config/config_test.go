@@ -195,7 +195,7 @@ func TestConfig_FlagsReachGenericSections(t *testing.T) {
 	cutoff := time.Now()
 	c.AddExcludeAfterTime(&cutoff)
 	c.AddIncludeTags(map[string]Expression{"team": {RE: *regexp.MustCompile("^a$")}})
-	for _, key := range []string{"EC2ClientVpnEndpoint", "GcpComputeFirewall"} {
+	for _, key := range []string{"EC2ClientVpnEndpoint", "GcpComputeDisk"} {
 		require.Equal(t, &cutoff, c.Section(key).ExcludeRule.TimeAfter, key)
 		require.Contains(t, c.Section(key).IncludeRule.Tags, "team", key)
 	}

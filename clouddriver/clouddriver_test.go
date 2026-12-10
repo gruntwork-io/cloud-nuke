@@ -37,7 +37,7 @@ func TestATypesNamesFollowItsCloudsNames(t *testing.T) {
 		"AWS::EC2::VPCEndpointService":                    {"ec2-vpc-endpoint-service", "EC2VPCEndpointService"},
 		"AWS::Route53Resolver::ResolverRule":              {"route53-resolver-resolver-rule", "Route53ResolverResolverRule"},
 		"Alexa::ASK::Skill":                               {"ask-skill", "ASKSkill"},
-		"compute.googleapis.com/Firewall":                 {"gcp-compute-firewall", "GcpComputeFirewall"},
+		"compute.googleapis.com/Disk":                     {"gcp-compute-disk", "GcpComputeDisk"},
 		"compute.googleapis.com/ForwardingRule":           {"gcp-compute-forwarding-rule", "GcpComputeForwardingRule"},
 		"tagmanager.googleapis.com/Built_in_variable":     {"gcp-tagmanager-built-in-variable", "GcpTagmanagerBuilt_in_variable"},
 		"networkconnectivity.googleapis.com/ServiceClass": {"gcp-networkconnectivity-service-class", "GcpNetworkconnectivityServiceClass"},
@@ -54,16 +54,16 @@ func TestATypesNamesFollowItsCloudsNames(t *testing.T) {
 func TestGenericTakesEachUncoveredTypeTheDriverListsAndDeletes(t *testing.T) {
 	both := []string{"list", "get", "delete"}
 	types := []Type{
-		{Type: "AWS::EC2::ClientVpnEndpoint", Methods: both},
-		{Type: "AWS::EC2::ClientVPNEndpoint", Methods: both},
-		{Type: "AWS::EC2::VPC", Methods: both},
-		{Type: "AWS::Lambda::LayerVersion", Methods: []string{"get", "delete"}},
-		{Type: "AWS::IAM::AccessKey", Methods: []string{"list", "get"}},
-		{Type: "AWS::S3::Bucket", Methods: both},
-		{Type: "AWS::SES::Template", Methods: both},
-		{Type: "AWS::Ses::Template", Methods: both},
-		{Type: "AWS::IoT::Thing", Methods: both},
-		{Type: "AWS::IOT::Thing", Methods: both},
+		{Type: "AWS::EC2::ClientVpnEndpoint", Methods: both, Taggable: true},
+		{Type: "AWS::EC2::ClientVPNEndpoint", Methods: both, Taggable: true},
+		{Type: "AWS::EC2::VPC", Methods: both, Taggable: true},
+		{Type: "AWS::Lambda::LayerVersion", Methods: []string{"get", "delete"}, Taggable: true},
+		{Type: "AWS::IAM::AccessKey", Methods: []string{"list", "get"}, Taggable: true},
+		{Type: "AWS::S3::Bucket", Methods: both, Taggable: true},
+		{Type: "AWS::SES::Template", Methods: both, Taggable: true},
+		{Type: "AWS::Ses::Template", Methods: both, Taggable: true},
+		{Type: "AWS::IoT::TopicRule", Methods: both, Taggable: true},
+		{Type: "AWS::IOT::TopicRule", Methods: both, Taggable: true},
 	}
 	covered := map[string]bool{"AWS::EC2::VPC": true}
 	taken := func(name, key string) bool { return name == "s3-bucket" || key == "SESTemplate" }
@@ -72,6 +72,20 @@ func TestGenericTakesEachUncoveredTypeTheDriverListsAndDeletes(t *testing.T) {
 		got = append(got, typ.Type)
 	}
 	// AWS::EC2::ClientVPNEndpoint has the name of the type before it. AWS::SES::Template's key is
-	// taken, so AWS::Ses::Template, of the same name, keeps it. io-t-thing and iot-thing differ.
-	require.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Ses::Template", "AWS::IoT::Thing", "AWS::IOT::Thing"}, got)
+	// taken, so AWS::Ses::Template, of the same name, keeps it. io-t-topic-rule and iot-topic-rule differ.
+	require.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Ses::Template", "AWS::IoT::TopicRule", "AWS::IOT::TopicRule"}, got)
+}
+
+// A type whose resources carry no tags is left out, since the exclusion tag cannot protect them.
+func TestGenericLeavesOutATypeWhoseResourcesCarryNoTags(t *testing.T) {
+	both := []string{"list", "get", "delete"}
+	types := []Type{
+		{Type: "AWS::EC2::Route", Methods: both},
+		{Type: "AWS::EC2::ClientVpnEndpoint", Methods: both, Taggable: true},
+	}
+	var got []string
+	for _, typ := range Generic(types, nil, func(string, string) bool { return false }) {
+		got = append(got, typ.Type)
+	}
+	require.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint"}, got)
 }

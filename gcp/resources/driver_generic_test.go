@@ -39,49 +39,49 @@ func genericOf(t *testing.T, typ clouddriver.Type, resources []clouddriver.Resou
 
 func TestAGenericGCPTypeListsFiltersAndDeletesThroughTheDriver(t *testing.T) {
 	typ := clouddriver.Type{
-		Type: "compute.googleapis.com/Subnetwork", ScopeKinds: []string{"region"}, Methods: []string{"list", "delete"},
+		Type: "compute.googleapis.com/Address", ScopeKinds: []string{"region"}, Methods: []string{"list", "delete"}, Taggable: true,
 		Sources: map[string]json.RawMessage{"createdAt": json.RawMessage(`{"property":"creationTimestamp"}`)},
 	}
 	old, recent := time.Now().Add(-48*time.Hour), time.Now()
-	subnet := func(region, name string, at *time.Time, deletable bool) clouddriver.Resource {
-		return clouddriver.Resource{NativeID: "projects/p/regions/" + region + "/subnetworks/" + name, Scope: region, Name: name, CreatedAt: at, Tags: map[string]string{}, Deletable: deletable, NotDeletableReason: map[bool]string{false: "in use"}[deletable]}
+	address := func(region, name string, at *time.Time, deletable bool) clouddriver.Resource {
+		return clouddriver.Resource{NativeID: "projects/p/regions/" + region + "/addresses/" + name, Scope: region, Name: name, CreatedAt: at, Tags: map[string]string{}, Deletable: deletable, NotDeletableReason: map[bool]string{false: "in use"}[deletable]}
 	}
 	r := genericOf(t, typ, []clouddriver.Resource{
-		subnet("us-central1", "test-old", &old, true),
-		subnet("us-central1", "test-new", &recent, true),
-		subnet("us-central1", "test-locked", &old, false),
-		subnet("europe-west1", "test-elsewhere", &old, true),
-		subnet("us-central1", "prod", &old, true),
+		address("us-central1", "test-old", &old, true),
+		address("us-central1", "test-new", &recent, true),
+		address("us-central1", "test-locked", &old, false),
+		address("europe-west1", "test-elsewhere", &old, true),
+		address("us-central1", "prod", &old, true),
 	}, GcpConfig{Locations: []string{"us-central1"}})
-	require.Equal(t, "gcp-compute-subnetwork", r.ResourceName())
+	require.Equal(t, "gcp-compute-address", r.ResourceName())
 
 	cutoff := time.Now().Add(-24 * time.Hour)
-	cfg := config.Config{Generic: map[string]*config.ResourceType{"GcpComputeSubnetwork": {
+	cfg := config.Config{Generic: map[string]*config.ResourceType{"GcpComputeAddress": {
 		IncludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^test-")}}},
 		ExcludeRule: config.FilterRule{TimeAfter: &cutoff},
 	}}}
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
-	require.Equal(t, []string{"projects/p/regions/us-central1/subnetworks/test-old"}, ids)
+	require.Equal(t, []string{"projects/p/regions/us-central1/addresses/test-old"}, ids)
 
 	results, err := r.Nuke(context.Background(), ids)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.NoError(t, results[0].Error)
-	require.Equal(t, []string{"//compute.googleapis.com/projects/p/regions/us-central1/subnetworks/test-old"}, clouddrivertest.Deleted(t))
+	require.Equal(t, []string{"//compute.googleapis.com/projects/p/regions/us-central1/addresses/test-old"}, clouddrivertest.Deleted(t))
 }
 
 // A type that lives in no region cannot be narrowed by --region, so it is left out of such a run
 // as cloud-nuke's own types in no location are.
 func TestAGlobalGenericGCPTypeHasNoLocation(t *testing.T) {
-	typ := clouddriver.Type{Type: "compute.googleapis.com/Firewall", ScopeKinds: []string{"global"}, Methods: []string{"list", "delete"}}
+	typ := clouddriver.Type{Type: "compute.googleapis.com/Image", ScopeKinds: []string{"global"}, Methods: []string{"list", "delete"}, Taggable: true}
 	r := genericOf(t, typ, []clouddriver.Resource{
-		{NativeID: "projects/p/global/firewalls/allow-ssh", Scope: "global", Name: "allow-ssh", Tags: map[string]string{}, Deletable: true},
+		{NativeID: "projects/p/global/images/base", Scope: "global", Name: "base", Tags: map[string]string{}, Deletable: true},
 	}, GcpConfig{})
 	require.Equal(t, LocationNone, r.LocationScope())
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
-	require.Equal(t, []string{"projects/p/global/firewalls/allow-ssh"}, ids)
+	require.Equal(t, []string{"projects/p/global/images/base"}, ids)
 
 	narrowed := genericOf(t, typ, nil, GcpConfig{Locations: []string{"us-central1"}})
 	_, err = narrowed.GetAndSetIdentifiers(context.Background(), config.Config{})

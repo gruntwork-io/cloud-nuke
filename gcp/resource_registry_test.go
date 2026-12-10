@@ -20,12 +20,12 @@ func TestGenericGCPTypesAreTheDriverTypesNoOwnTypeCovers(t *testing.T) {
 	clouddrivertest.Use(t, "gcp", nil)
 	both := []string{"list", "get", "delete"}
 	clouddrivertest.UseTypes(t, []clouddriver.Type{
-		{Type: "compute.googleapis.com/Firewall", Methods: both, ScopeKinds: []string{"global"}},
-		{Type: "storage.googleapis.com/Bucket", Methods: both, ScopeKinds: []string{"global"}},
-		{Type: "pubsub.googleapis.com/Topic", Methods: both, ScopeKinds: []string{"global"}},
-		{Type: "pubsub.googleapis.com/Schema", Methods: []string{"list", "get"}, ScopeKinds: []string{"global"}},
+		{Type: "compute.googleapis.com/Disk", Methods: both, ScopeKinds: []string{"zone"}, Taggable: true},
+		{Type: "storage.googleapis.com/Bucket", Methods: both, ScopeKinds: []string{"global"}, Taggable: true},
+		{Type: "pubsub.googleapis.com/Topic", Methods: both, ScopeKinds: []string{"global"}, Taggable: true},
+		{Type: "pubsub.googleapis.com/Schema", Methods: []string{"list", "get"}, ScopeKinds: []string{"global"}, Taggable: true},
 	})
 	types, err := genericTypes("registry-test")
 	require.NoError(t, err)
-	require.Equal(t, []string{"GcpComputeFirewall"}, clouddriver.ConfigKeys(types))
+	require.Equal(t, []string{"GcpComputeDisk"}, clouddriver.ConfigKeys(types))
 }
