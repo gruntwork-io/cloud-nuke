@@ -40,8 +40,12 @@ func NewGeneric(t clouddriver.Type) GcpResource {
 			if err != nil {
 				return nil, err
 			}
-			if len(unread) > 0 {
-				return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", t.Type, unread[0].Scope, unread[0].Error)
+			// A scope the location filter leaves out holds nothing the run would take, so only one it
+			// keeps fails the type.
+			for _, sc := range unread {
+				if zoneMatchesLocationFilter(filter, sc.Scope) {
+					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", t.Type, sc.Scope, sc.Error)
+				}
 			}
 			var keep []*string
 			for _, one := range found {

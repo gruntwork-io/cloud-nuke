@@ -534,6 +534,13 @@ func GetConfig(filePath string) (*Config, error) {
 		return nil, err
 	}
 
+	// A section written with no value, as "EC2ClientVpnEndpoint:", loads as nil; it is an empty one.
+	for key, s := range configObj.Generic {
+		if s == nil {
+			configObj.Generic[key] = &ResourceType{}
+		}
+	}
+
 	return &configObj, nil
 }
 

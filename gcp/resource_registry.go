@@ -2,6 +2,7 @@ package gcp
 
 import (
 	"context"
+	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
@@ -53,6 +54,10 @@ func genericResources(cfg resources.GcpConfig) ([]GcpResource, error) {
 	return out, nil
 }
 
+// driverDiscoveryTimeout is how long a run waits for the driver to start and describe its types, so
+// a driver that never answers fails the run rather than hang it.
+const driverDiscoveryTimeout = 2 * time.Minute
+
 // genericTypes are the GCP driver's types that get a resource type of their own in project: each it
 // lists and deletes, whose resources carry labels, that none of cloud-nuke's own types covers. It is
 // none without a driver.
@@ -61,7 +66,8 @@ func genericTypes(projectID string) ([]clouddriver.Type, error) {
 	if path == "" {
 		return nil, nil
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), driverDiscoveryTimeout)
+	defer cancel()
 	d, err := clouddriver.Open(ctx, path, projectID)
 	if err != nil {
 		return nil, err

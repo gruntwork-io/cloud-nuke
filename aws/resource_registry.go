@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/gruntwork-io/cloud-nuke/aws/resources"
@@ -294,13 +295,19 @@ func generic(types []clouddriver.Type) []clouddriver.Type {
 	return clouddriver.Generic(types, covered, taken)
 }
 
+// driverDiscoveryTimeout is how long a run waits for the driver to start and describe its types, so
+// a driver that never answers fails the run rather than hang it.
+const driverDiscoveryTimeout = 2 * time.Minute
+
 // driverTypes asks the AWS driver for its types, with the credentials the global region's session has.
 func driverTypes() ([]clouddriver.Type, error) {
 	cfg, err := NewSession(GlobalRegion)
 	if err != nil {
 		return nil, err
 	}
-	return resources.DriverTypes(context.Background(), cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), driverDiscoveryTimeout)
+	defer cancel()
+	return resources.DriverTypes(ctx, cfg)
 }
 
 func toAwsResourcesPointer(res []resources.AwsResource) []*resources.AwsResource {

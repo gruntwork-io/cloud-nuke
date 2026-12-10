@@ -1077,3 +1077,16 @@ func TestShouldIncludeBasedOnTag_NilTagsSafety(t *testing.T) {
 	r2 := ResourceType{}
 	assert.True(t, r2.ShouldIncludeBasedOnTag(nil))
 }
+
+// A section written with no value loads as an empty one, so the run's flags and its type read it.
+func TestConfig_ASectionWithNoValueLoadsEmpty(t *testing.T) {
+	tmpFile := filepath.Join(t.TempDir(), "empty.yaml")
+	require.NoError(t, os.WriteFile(tmpFile, []byte("EC2ClientVpnEndpoint:\nGcpComputeDisk: null\n"), 0644))
+	c, err := GetConfig(tmpFile)
+	require.NoError(t, err)
+	timeout := time.Minute
+	c.AddTimeout(&timeout)
+	for _, key := range []string{"EC2ClientVpnEndpoint", "GcpComputeDisk"} {
+		require.Equal(t, "1m0s", c.Section(key).Timeout, key)
+	}
+}

@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
 	"github.com/gruntwork-io/cloud-nuke/config"
+	"github.com/gruntwork-io/cloud-nuke/resource"
 	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/require"
 )
@@ -737,4 +739,77 @@ func TestAVPCsRouteTableGoesAfterItsAssociations(t *testing.T) {
 	_, err = r.Nuke(context.Background(), ids)
 	require.NoError(t, err)
 	require.Equal(t, []string{"aws/" + assoc + "/us-east-1/rtbassoc-1", table, sn, v}, clouddrivertest.Deleted(t))
+}
+
+// A VPC's delete takes the peering connection with a kept VPC and its own route table that routes to
+// it, but leaves the kept VPC's route table that routes to it, which AWS would not delete with the VPC.
+func TestAVPCsDeleteLeavesAKeptVPCsRouteTable(t *testing.T) {
+	const vpc, pcx, rt = "AWS::EC2::VPC", "AWS::EC2::VPCPeeringConnection", "AWS::EC2::RouteTable"
+	a, b := "aws/"+vpc+"/us-east-1/vpc-a", "aws/"+vpc+"/us-east-1/vpc-b"
+	peering := "aws/" + pcx + "/us-east-1/pcx-1"
+	tableA, tableB := "aws/"+rt+"/us-east-1/rtb-a", "aws/"+rt+"/us-east-1/rtb-b"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: a, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "doomed"}, Deletable: true},
+		{ID: b, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "kept"}, Deletable: true},
+		{ID: peering, Type: pcx, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: a, Property: "VpcId"}, {ID: b, Property: "PeerVpcId"}}},
+		{ID: tableA, Type: rt, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: a, Property: "VpcId"}, {ID: peering, Property: "Routes.VpcPeeringConnectionId"}}},
+		{ID: tableB, Type: rt, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: b, Property: "VpcId"}, {ID: peering, Property: "Routes.VpcPeeringConnectionId"}}},
+	}, NewEC2VPC(), vpc, NameFromTag("Name"), AlsoDelete(pcx), AlsoDelete(rt))
+	cfg := config.Config{VPC: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"vpc-a"}, ids)
+	_, err = r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Equal(t, []string{peering, tableA, a}, clouddrivertest.Deleted(t))
+}
+
+// What references a resource is deleted first only while the resource is still the one the run
+// listed: the instance profiles of a role recreated under the same name since are left, and the
+// role's delete is refused.
+func TestAlsoDeleteLeavesWhatReferencesAReplacedResource(t *testing.T) {
+	const role, profile = "AWS::IAM::Role", "AWS::IAM::InstanceProfile"
+	app, appProfile := "aws/"+role+"/global/app", "aws/"+profile+"/global/app"
+	current := clouddriver.Resource{ID: app, NativeID: "app", Type: role, Scope: "global", Name: "app", UID: "AROA2", Deletable: true}
+	clouddrivertest.Use(t, "aws", []clouddriver.Resource{
+		current,
+		{ID: appProfile, NativeID: "app", Type: profile, Scope: "global", Deletable: true, References: []clouddriver.Reference{{ID: app, Property: "Roles"}}},
+	})
+	stands++
+	d, err := clouddriver.Open(context.Background(), clouddriver.Path("aws"), fmt.Sprintf("%012d", stands))
+	require.NoError(t, err)
+	var o driverOptions
+	AlsoDelete(profile)(&o)
+
+	var known clouddriver.IDs
+	replaced := current
+	replaced.UID = "AROA1"
+	known.Put("app", replaced)
+	results := o.nuker(&known, role)(context.Background(), d, resource.Scope{Region: "global"}, "iam-role", []*string{aws.String("app")})
+	require.ErrorContains(t, results[0].Error, "expectMismatch")
+	require.Empty(t, clouddrivertest.Deleted(t), "no profile of the new role is deleted")
+
+	known.Put("app", current)
+	results = o.nuker(&known, role)(context.Background(), d, resource.Scope{Region: "global"}, "iam-role", []*string{aws.String("app")})
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{appProfile, app}, clouddrivertest.Deleted(t))
+}
+
+// An Init that succeeds after one that failed clears the failure, so the type lists through the driver.
+func TestAnInitThatSucceedsClearsAnEarlierFailure(t *testing.T) {
+	const typ = "AWS::RDS::DBParameterGroup"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/app", Type: typ, Scope: "us-east-1", Name: "app", Tags: map[string]string{}, Deletable: true},
+	}, NewRdsParameterGroup(), typ)
+	works := driverAccount
+	driverAccount = func(context.Context, aws.Config) (string, error) { return "", errors.New("no credentials") }
+	r.Init(aws.Config{Region: "us-east-1"}, "")
+	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.ErrorContains(t, err, "no credentials")
+
+	driverAccount = works
+	r.Init(aws.Config{Region: "us-east-1"}, "")
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"app"}, ids)
 }

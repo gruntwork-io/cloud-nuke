@@ -312,14 +312,12 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				res.Scope.Region = "global"
 			}
 			ctx := context.Background()
+			// Each attempt sets the outcome, so a later Init that succeeds clears an earlier failure.
 			account, err := driverAccount(ctx, cfg)
-			if err != nil {
-				res.InitializationError = err
-				return
+			if err == nil {
+				res.Client, err = clouddriver.Open(ctx, path, account)
 			}
-			if res.Client, err = clouddriver.Open(ctx, path, account); err != nil {
-				res.InitializationError = err
-			}
+			res.InitializationError = err
 		}),
 		ConfigGetter: configGetter,
 		Lister: func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
@@ -496,20 +494,55 @@ func (o driverOptions) nuker(known *clouddriver.IDs, driverType string) resource
 		return nuke
 	}
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
-		targets := map[string]bool{}
-		for _, ident := range identifiers {
-			targets[known.Listed(aws.ToString(ident)).ID] = true
+		listed := make([]clouddriver.Resource, len(identifiers))
+		for i, ident := range identifiers {
+			listed[i] = known.Listed(aws.ToString(ident))
 		}
+		targets := unchanged(ctx, d, scope.Region, append([]string{driverType}, o.alsoList...), listed)
 		deleteReferencing(ctx, d, o.also, o.alsoVia, scope.Region, targets)
 		return nuke(ctx, d, scope, resourceType, identifiers)
 	}
+}
+
+// unchanged holds the driver ID of each of listed that a new list of types in region still finds with
+// the uid the run's list read, so what references a resource that took its place since, as the
+// instance profiles of a role recreated under the same name, is not deleted for it. The delete of one
+// left out still goes, and the driver refuses it. When the list fails, it holds none.
+func unchanged(ctx context.Context, d *clouddriver.Client, region string, types []string, listed []clouddriver.Resource) map[string]bool {
+	uids := map[string]string{}
+	for _, typ := range types {
+		found, unread, err := d.List(ctx, typ, []string{region}, false)
+		if err == nil && len(unread) > 0 {
+			err = unread[0].Error
+		}
+		if err != nil {
+			logging.Warnf("Could not list %s in %s to check that the resources being deleted are still the ones listed, so nothing that references them is deleted first: %v", typ, region, err)
+			return nil
+		}
+		for _, r := range found {
+			if r.ReadError == nil {
+				uids[r.ID] = r.UID
+			}
+		}
+	}
+	out := map[string]bool{}
+	for _, r := range listed {
+		if uid, ok := uids[r.ID]; !ok || uid != r.UID {
+			logging.Warnf("Not deleting what references %s first: it is gone, or was replaced, since the run listed it", r.NativeID)
+			continue
+		}
+		out[r.ID] = true
+	}
+	return out
 }
 
 // deleteReferencing deletes, type by type in the order types gives, every resource of those types in
 // region that references one of targets, and every one that references, or is named by, one of
 // another type that does: a network interface in a subnet of a VPC being deleted, or the internet
 // gateway a deleted VPC's gateway attachment names. A resource that only references one of its own
-// type, as a security group in another VPC whose rule names a group being deleted, is left. It logs what it
+// type, as a security group in another VPC whose rule names a group being deleted, is left, and so is
+// one reached only through another that names a kept resource of a target's type, as a route table
+// in a kept VPC that routes to a peering connection with a deleted one. It logs what it
 // cannot list or delete rather than fail, so the delete that needs them fails with AWS's own reason.
 func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []string, via map[string][]string, region string, targets map[string]bool) {
 	found := map[string][]clouddriver.Resource{}
@@ -553,12 +586,29 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			}
 		}
 	}
+	// kept says whether r names a resource of a target's type that is not a target, as a route table
+	// names the VPC it is in.
+	targetTypes := map[string]bool{}
+	for id := range targets {
+		targetTypes[typeOf(id)] = true
+	}
+	kept := func(r clouddriver.Resource) bool {
+		return slices.ContainsFunc(r.References, func(ref clouddriver.Reference) bool {
+			return !targets[ref.ID] && targetTypes[typeOf(ref.ID)]
+		})
+	}
 	for _, typ := range types {
 		var refs []clouddriver.Resource
 		for _, r := range found[typ] {
 			through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, direct[other]) }) ||
 				slices.ContainsFunc(namedBy[r.ID], func(other string) bool { return other != typ })
 			if !direct[typ][r.ID] && !through {
+				continue
+			}
+			// One reached only through another belongs to a kept resource it names, as a route table in
+			// a kept VPC that routes to a peering connection with a deleted one, so it is left.
+			if !direct[typ][r.ID] && kept(r) {
+				logging.Debugf("Leaving %s: it belongs to a resource the run keeps", r.ID)
 				continue
 			}
 			// What AWS deletes only with the resource, as a VPC's main route table, goes with it.
@@ -582,6 +632,14 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			}
 		}
 	}
+}
+
+// typeOf is the driver type a driver ID names, such as AWS::EC2::VPC in
+// aws/AWS::EC2::VPC/us-east-1/vpc-0abc.
+func typeOf(id string) string {
+	_, rest, _ := strings.Cut(id, "/")
+	typ, _, _ := strings.Cut(rest, "/")
+	return typ
 }
 
 // referenced holds the driver ID of every resource a resource of a type o.usedBy names in region.

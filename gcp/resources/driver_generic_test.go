@@ -87,3 +87,25 @@ func TestAGlobalGenericGCPTypeHasNoLocation(t *testing.T) {
 	_, err = narrowed.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.ErrorAs(t, err, &LocationFilterNotApplicableError{})
 }
+
+// A scope the driver could not read fails the type only when --region keeps it: one outside the
+// filter holds nothing the run would take, so the rest of the type is still listed.
+func TestAGenericGCPTypeFailsOnlyForAnUnreadScopeTheFilterKeeps(t *testing.T) {
+	typ := clouddriver.Type{Type: "compute.googleapis.com/Address", ScopeKinds: []string{"region"}, Methods: []string{"list", "delete"}, Taggable: true}
+	fixtures := func() []clouddriver.Resource {
+		return []clouddriver.Resource{
+			{NativeID: "projects/p/regions/us-central1/addresses/a", Scope: "us-central1", Name: "a", Tags: map[string]string{}, Deletable: true},
+			{NativeID: "projects/p/regions/europe-west1/addresses/unreadable", Scope: "europe-west1"},
+		}
+	}
+	r := genericOf(t, typ, fixtures(), GcpConfig{Locations: []string{"us-central1"}})
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"projects/p/regions/us-central1/addresses/a"}, ids)
+
+	for _, cfg := range []GcpConfig{{Locations: []string{"europe-west1"}}, {}} {
+		r = genericOf(t, typ, fixtures(), cfg)
+		_, err = r.GetAndSetIdentifiers(context.Background(), config.Config{})
+		require.ErrorContains(t, err, "could not read", "%+v", cfg)
+	}
+}
