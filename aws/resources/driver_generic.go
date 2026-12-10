@@ -25,7 +25,9 @@ func DriverTypes(ctx context.Context, cfg aws.Config) ([]clouddriver.Type, error
 
 // NewGeneric is a resource type of its own for the driver type t, named as t.Names says, which lists
 // and deletes t's resources through the driver. Its config section's filters match the name, tags and
-// creation time the driver reports, and it leaves out what the driver says cannot be deleted.
+// creation time the driver reports, and it leaves out what the driver says cannot be deleted. A type
+// the driver does not date is aged by the first-seen tag, stamped through the driver's update, when
+// the type offers one; otherwise its resources have no age.
 func NewGeneric(t clouddriver.Type) AwsResource {
 	name, key := t.Names()
 	base := NewAwsResource(&resource.Resource[*clouddriver.Client]{
@@ -35,6 +37,9 @@ func NewGeneric(t clouddriver.Type) AwsResource {
 	opts := []DriverBackedOption{SkipUndeletable()}
 	if t.Global() {
 		opts = append(opts, Global())
+	}
+	if !t.Dated() && t.Updates() {
+		opts = append(opts, FirstSeenAge())
 	}
 	return DriverBacked(base, t.Type, opts...)
 }

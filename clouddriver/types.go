@@ -46,6 +46,15 @@ func (t Type) ListsAndDeletes() bool {
 	return slices.Contains(t.Methods, "list") && slices.Contains(t.Methods, "delete")
 }
 
+// Dated reports whether t's resources report when they were made.
+func (t Type) Dated() bool {
+	_, ok := t.Sources["createdAt"]
+	return ok
+}
+
+// Updates reports whether the driver can change t's resources.
+func (t Type) Updates() bool { return slices.Contains(t.Methods, "update") }
+
 // Global reports whether t's resources live only in the driver's global scope.
 func (t Type) Global() bool { return len(t.ScopeKinds) == 1 && t.ScopeKinds[0] == "global" }
 

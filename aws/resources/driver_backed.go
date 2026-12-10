@@ -3,6 +3,7 @@ package resources
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -627,14 +628,22 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 	stamp := util.FormatTimestamp(now)
 	// The tags keep the shape the cloud gives them: a list of Key and Value, or a map.
 	var tags any = []any{map[string]any{"Key": util.FirstSeenTagKey, "Value": stamp}}
-	switch cur := one.Property("Tags").(type) {
+	shown := one.Property("Tags")
+	switch cur := shown.(type) {
 	case []any:
 		tags = append(cur, map[string]any{"Key": util.FirstSeenTagKey, "Value": stamp})
 	case map[string]any:
 		cur[util.FirstSeenTagKey] = stamp
 		tags = cur
 	}
-	if err := d.Update(ctx, one, map[string]any{"Tags": tags}); err != nil {
+	err = d.Update(ctx, one, map[string]any{"Tags": tags})
+	// With no tags to show the shape, the list is a guess, which a type that keeps its tags as a map
+	// refuses with invalidParams. The driver changes nothing on that answer, so the map is tried once.
+	var refused *clouddriver.Error
+	if shown == nil && errors.As(err, &refused) && refused.Kind == "invalidParams" {
+		err = d.Update(ctx, one, map[string]any{"Tags": map[string]any{util.FirstSeenTagKey: stamp}})
+	}
+	if err != nil {
 		return nil, false, fmt.Errorf("the cloud driver could not stamp its first-seen tag: %w", err)
 	}
 	return &now, true, nil

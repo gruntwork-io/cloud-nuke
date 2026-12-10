@@ -244,6 +244,17 @@ func serve(resources []clouddriver.Resource) {
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "not allowed to tag " + p.ID, "data": map[string]any{"kind": "accessDenied"}}})
 				continue
 			}
+			// "/map-tags" keeps its tags as a map, so it refuses a list of them with invalidParams, as
+			// the driver does; "/map-tags-denied" refuses the list with accessDenied instead.
+			var patch struct {
+				Tags json.RawMessage `json:"Tags"`
+			}
+			_ = json.Unmarshal(p.Patch, &patch)
+			if strings.HasPrefix(string(patch.Tags), "[") && (strings.HasSuffix(p.ID, "/map-tags") || strings.HasSuffix(p.ID, "/map-tags-denied")) {
+				kind := map[bool]string{true: "invalidParams", false: "accessDenied"}[strings.HasSuffix(p.ID, "/map-tags")]
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "Tags is not a list", "data": map[string]any{"kind": kind}}})
+				continue
+			}
 			if expect, empty := expectIn(p.Expect); empty || !expect.matches(current) {
 				kind := map[bool]string{true: "invalidParams", false: "expectMismatch"}[empty]
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "refused", "data": map[string]any{"kind": kind}}})
