@@ -39,8 +39,8 @@ var nativeDriverTypes = map[string]bool{
 }
 
 // genericResources returns a generic resource type, initialized with cfg, for each generic driver
-// type of cfg's project. They come after the types above, since no order is known for them: the
-// engine retries what fails.
+// type of cfg's project. They come after the types above, since no order is known for them: a
+// delete that fails on what still depends on it succeeds on a later run.
 func genericResources(cfg resources.GcpConfig) ([]GcpResource, error) {
 	types, err := genericTypes(cfg.ProjectID)
 	if err != nil {

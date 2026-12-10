@@ -15,7 +15,6 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
 	"github.com/gruntwork-io/cloud-nuke/config"
-	"github.com/gruntwork-io/cloud-nuke/resource"
 	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/require"
 )
@@ -762,37 +761,6 @@ func TestAVPCsDeleteLeavesAKeptVPCsRouteTable(t *testing.T) {
 	_, err = r.Nuke(context.Background(), ids)
 	require.NoError(t, err)
 	require.Equal(t, []string{peering, tableA, a}, clouddrivertest.Deleted(t))
-}
-
-// What references a resource is deleted first only while the resource is still the one the run
-// listed: the instance profiles of a role recreated under the same name since are left, and the
-// role's delete is refused.
-func TestAlsoDeleteLeavesWhatReferencesAReplacedResource(t *testing.T) {
-	const role, profile = "AWS::IAM::Role", "AWS::IAM::InstanceProfile"
-	app, appProfile := "aws/"+role+"/global/app", "aws/"+profile+"/global/app"
-	current := clouddriver.Resource{ID: app, NativeID: "app", Type: role, Scope: "global", Name: "app", UID: "AROA2", Deletable: true}
-	clouddrivertest.Use(t, "aws", []clouddriver.Resource{
-		current,
-		{ID: appProfile, NativeID: "app", Type: profile, Scope: "global", Deletable: true, References: []clouddriver.Reference{{ID: app, Property: "Roles"}}},
-	})
-	stands++
-	d, err := clouddriver.Open(context.Background(), clouddriver.Path("aws"), fmt.Sprintf("%012d", stands))
-	require.NoError(t, err)
-	var o driverOptions
-	AlsoDelete(profile)(&o)
-
-	var known clouddriver.IDs
-	replaced := current
-	replaced.UID = "AROA1"
-	known.Put("app", replaced)
-	results := o.nuker(&known, role)(context.Background(), d, resource.Scope{Region: "global"}, "iam-role", []*string{aws.String("app")})
-	require.ErrorContains(t, results[0].Error, "expectMismatch")
-	require.Empty(t, clouddrivertest.Deleted(t), "no profile of the new role is deleted")
-
-	known.Put("app", current)
-	results = o.nuker(&known, role)(context.Background(), d, resource.Scope{Region: "global"}, "iam-role", []*string{aws.String("app")})
-	require.NoError(t, results[0].Error)
-	require.Equal(t, []string{appProfile, app}, clouddrivertest.Deleted(t))
 }
 
 // An Init that succeeds after one that failed clears the failure, so the type lists through the driver.

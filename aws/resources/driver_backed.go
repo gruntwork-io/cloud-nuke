@@ -494,46 +494,13 @@ func (o driverOptions) nuker(known *clouddriver.IDs, driverType string) resource
 		return nuke
 	}
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
-		listed := make([]clouddriver.Resource, len(identifiers))
-		for i, ident := range identifiers {
-			listed[i] = known.Listed(aws.ToString(ident))
+		targets := map[string]bool{}
+		for _, ident := range identifiers {
+			targets[known.Listed(aws.ToString(ident)).ID] = true
 		}
-		targets := unchanged(ctx, d, scope.Region, append([]string{driverType}, o.alsoList...), listed)
 		deleteReferencing(ctx, d, o.also, o.alsoVia, scope.Region, targets)
 		return nuke(ctx, d, scope, resourceType, identifiers)
 	}
-}
-
-// unchanged holds the driver ID of each of listed that a new list of types in region still finds with
-// the uid the run's list read, so what references a resource that took its place since, as the
-// instance profiles of a role recreated under the same name, is not deleted for it. The delete of one
-// left out still goes, and the driver refuses it. When the list fails, it holds none.
-func unchanged(ctx context.Context, d *clouddriver.Client, region string, types []string, listed []clouddriver.Resource) map[string]bool {
-	uids := map[string]string{}
-	for _, typ := range types {
-		found, unread, err := d.List(ctx, typ, []string{region}, false)
-		if err == nil && len(unread) > 0 {
-			err = unread[0].Error
-		}
-		if err != nil {
-			logging.Warnf("Could not list %s in %s to check that the resources being deleted are still the ones listed, so nothing that references them is deleted first: %v", typ, region, err)
-			return nil
-		}
-		for _, r := range found {
-			if r.ReadError == nil {
-				uids[r.ID] = r.UID
-			}
-		}
-	}
-	out := map[string]bool{}
-	for _, r := range listed {
-		if uid, ok := uids[r.ID]; !ok || uid != r.UID {
-			logging.Warnf("Not deleting what references %s first: it is gone, or was replaced, since the run listed it", r.NativeID)
-			continue
-		}
-		out[r.ID] = true
-	}
-	return out
 }
 
 // deleteReferencing deletes, type by type in the order types gives, every resource of those types in

@@ -42,7 +42,8 @@ func getRegisteredGlobalResources() []resources.AwsResource {
 }
 
 // getRegisteredRegionalResources returns cloud-nuke's own regional resource types, then the generic
-// ones, which come last since no order is known for them: the engine retries what fails.
+// ones, which come last since no order is known for them: a delete that fails on what still depends
+// on it succeeds on a later run.
 func getRegisteredRegionalResources() []resources.AwsResource {
 	return append(regionalResources(), genericResources(false)...)
 }
