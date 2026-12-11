@@ -57,8 +57,7 @@ func (f *fakeCloudRunJobs) DeleteJob(ctx context.Context, name string) error {
 
 func jobIn(location, name string) CloudRunJob {
 	return CloudRunJob{
-		Name:     fmt.Sprintf("projects/p/locations/%s/jobs/%s", location, name),
-		Location: location,
+		Name: fmt.Sprintf("projects/p/locations/%s/jobs/%s", location, name),
 	}
 }
 
