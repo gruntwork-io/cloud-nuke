@@ -90,10 +90,40 @@ func NewCloudRunServices() GcpResource {
 	}, LocationAppliedByLister)
 }
 
+// cloudRunItem holds the common fields needed to filter a Cloud Run service or
+// job during regional listing.
+type cloudRunItem struct {
+	name    string
+	created time.Time
+	labels  map[string]string
+}
+
 // listCloudRunServices returns the services in the regions the location filter
 // allows and the config filters keep.
 func listCloudRunServices(ctx context.Context, client CloudRunServicesAPI, scope resource.Scope, cfg config.ResourceType, gcpCfg GcpConfig) ([]*string, error) {
-	locations, err := client.ListLocations(ctx, scope.ProjectID)
+	return listCloudRunResources(
+		ctx, scope, cfg, gcpCfg, "service", "services",
+		client.ListLocations,
+		client.ListServices,
+		func(s CloudRunService) cloudRunItem {
+			return cloudRunItem{name: s.Name, created: s.Created, labels: s.Labels}
+		},
+	)
+}
+
+// listCloudRunResources lists Cloud Run services or jobs across all regions the
+// location filter allows and keeps the ones that match the config filters.
+func listCloudRunResources[T any](
+	ctx context.Context,
+	scope resource.Scope,
+	cfg config.ResourceType,
+	gcpCfg GcpConfig,
+	singular, plural string,
+	listLocations func(ctx context.Context, projectID string) ([]string, error),
+	listInRegion func(ctx context.Context, projectID, location string) ([]T, error),
+	toItem func(T) cloudRunItem,
+) ([]*string, error) {
+	locations, err := listLocations(ctx, scope.ProjectID)
 	if err != nil {
 		return nil, fmt.Errorf("error listing Cloud Run locations: %w", err)
 	}
@@ -113,29 +143,33 @@ func listCloudRunServices(ctx context.Context, client CloudRunServicesAPI, scope
 	var lastErr error
 
 	for _, location := range asked {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
 		}
 
-		services, err := client.ListServices(ctx, scope.ProjectID, location)
-		if err != nil {
+		entries, listErr := listInRegion(ctx, scope.ProjectID, location)
+		if listErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			// One region refusing must not cost the rest of the run, which is
 			// the whole point of asking them one at a time.
-			logging.Debugf("Could not list Cloud Run services in %s: %v", location, err)
+			logging.Debugf("Could not list Cloud Run %s in %s: %v", plural, location, listErr)
 			refused = append(refused, location)
-			lastErr = err
+			lastErr = listErr
 			continue
 		}
 
-		for _, service := range services {
-			name := service.Name
-			created := service.Created
+		for _, entry := range entries {
+			item := toItem(entry)
+			name := item.name
+			created := item.created
 
 			// A config rule reads the short name, which is what the console
 			// shows and what somebody writing a rule types, while the
 			// identifier stays the full name the delete needs.
 			short := shortResourceName(name)
-			value := config.ResourceValue{Name: &short, Tags: service.Labels}
+			value := config.ResourceValue{Name: &short, Tags: item.labels}
 			if !created.IsZero() {
 				value.Time = &created
 			}
@@ -146,15 +180,15 @@ func listCloudRunServices(ctx context.Context, client CloudRunServicesAPI, scope
 		}
 	}
 
-	// Every region refusing is not a project with no services. It is a run that
-	// learned nothing, and answering zero would tell the engineer the project
-	// is clean.
+	// Every region refusing is not a project with no resources. It is a run
+	// that learned nothing, and answering zero would tell the engineer the
+	// project is clean.
 	if len(refused) == len(asked) {
-		return nil, fmt.Errorf("could not list Cloud Run services in any of the %d regions asked for, the last failure in %s: %w", len(asked), refused[len(refused)-1], lastErr)
+		return nil, fmt.Errorf("could not list Cloud Run %s in any of the %d regions asked for, the last failure in %s: %w", plural, len(asked), refused[len(refused)-1], lastErr)
 	}
 
 	if len(refused) > 0 {
-		logging.Warnf("Could not list Cloud Run services in %d of %d regions (%s), so any service there is left alone.", len(refused), len(asked), strings.Join(refused, ", "))
+		logging.Warnf("Could not list Cloud Run %s in %d of %d regions (%s), so any %s there is left alone.", plural, len(refused), len(asked), strings.Join(refused, ", "), singular)
 	}
 
 	return result, nil
@@ -191,9 +225,13 @@ type cloudRunServicesClient struct {
 }
 
 func (c cloudRunServicesClient) ListLocations(ctx context.Context, projectID string) ([]string, error) {
+	return listCloudRunLocations(ctx, c.locations, projectID)
+}
+
+func listCloudRunLocations(ctx context.Context, locations *runv1.APIService, projectID string) ([]string, error) {
 	var found []string
 
-	call := c.locations.Projects.Locations.List("projects/" + projectID)
+	call := locations.Projects.Locations.List("projects/" + projectID)
 	if err := call.Pages(ctx, func(page *runv1.ListLocationsResponse) error {
 		for _, location := range page.Locations {
 			if location != nil && location.LocationId != "" {
@@ -257,7 +295,7 @@ func (c cloudRunServicesClient) DeleteService(ctx context.Context, name string) 
 	// Cloud Run answers a delete with an operation, and the service is still
 	// there until it finishes. Returning early would report a deleted service
 	// that a later list still answers with.
-	return c.waitForOperation(ctx, operation)
+	return waitForCloudRunOperation(ctx, c.services, operation)
 }
 
 // cloudRunOperationWait is how long each wait call blocks server side. The API
@@ -265,10 +303,10 @@ func (c cloudRunServicesClient) DeleteService(ctx context.Context, name string) 
 // call rather than a delay the run always pays.
 const cloudRunOperationWait = 30 * time.Second
 
-// waitForOperation asks the API to hold the connection open until the operation
-// finishes, and asks again while it has not. The call is explicitly best
-// effort and may answer early, so one answer is not proof it is done.
-func (c cloudRunServicesClient) waitForOperation(ctx context.Context, operation *runv2.GoogleLongrunningOperation) error {
+// waitForCloudRunOperation asks the API to hold the connection open until the
+// operation finishes, and asks again while it has not. The call is explicitly
+// best effort and may answer early, so one answer is not proof it is done.
+func waitForCloudRunOperation(ctx context.Context, services *runv2.Service, operation *runv2.GoogleLongrunningOperation) error {
 	if operation == nil {
 		return nil
 	}
@@ -279,7 +317,7 @@ func (c cloudRunServicesClient) waitForOperation(ctx context.Context, operation 
 		}
 
 		request := &runv2.GoogleLongrunningWaitOperationRequest{Timeout: fmt.Sprintf("%ds", int(cloudRunOperationWait.Seconds()))}
-		answer, err := c.services.Projects.Locations.Operations.Wait(operation.Name, request).Context(ctx).Do()
+		answer, err := services.Projects.Locations.Operations.Wait(operation.Name, request).Context(ctx).Do()
 		if err != nil {
 			return fmt.Errorf("waiting for the delete to finish: %w", err)
 		}
