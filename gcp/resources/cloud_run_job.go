@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/config"
@@ -37,9 +36,6 @@ type CloudRunJob struct {
 	// projects/{project}/locations/{location}/jobs/{job}, which is what the
 	// delete call takes.
 	Name string
-
-	// Location is the region the job lives in.
-	Location string
 
 	Created time.Time
 	Labels  map[string]string
@@ -83,68 +79,14 @@ func NewCloudRunJobs() GcpResource {
 // listCloudRunJobs returns the jobs in the regions the location filter allows
 // and the config filters keep.
 func listCloudRunJobs(ctx context.Context, client CloudRunJobsAPI, scope resource.Scope, cfg config.ResourceType, gcpCfg GcpConfig) ([]*string, error) {
-	locations, err := client.ListLocations(ctx, scope.ProjectID)
-	if err != nil {
-		return nil, fmt.Errorf("error listing Cloud Run locations: %w", err)
-	}
-
-	var asked []string
-	for _, location := range locations {
-		if gcpCfg.MatchesLocationFilter(location) {
-			asked = append(asked, location)
-		}
-	}
-	if len(asked) == 0 {
-		return nil, nil
-	}
-
-	var result []*string
-	var refused []string
-	var lastErr error
-
-	for _, location := range asked {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-
-		jobs, listErr := client.ListJobs(ctx, scope.ProjectID, location)
-		if listErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			logging.Debugf("Could not list Cloud Run jobs in %s: %v", location, listErr)
-			refused = append(refused, location)
-			lastErr = listErr
-			continue
-		}
-
-		for _, job := range jobs {
-			name := job.Name
-			created := job.Created
-
-			short := shortResourceName(name)
-			value := config.ResourceValue{Name: &short, Tags: job.Labels}
-			if !created.IsZero() {
-				value.Time = &created
-			}
-
-			if cfg.ShouldInclude(value) {
-				result = append(result, &name)
-			}
-		}
-	}
-
-	// Every region refusing means nothing was read; returning an empty list
-	// would falsely report the project clean.
-	if len(refused) == len(asked) {
-		return nil, fmt.Errorf("could not list Cloud Run jobs in any of the %d regions asked for, the last failure in %s: %w", len(asked), refused[len(refused)-1], lastErr)
-	}
-
-	if len(refused) > 0 {
-		logging.Warnf("Could not list Cloud Run jobs in %d of %d regions (%s), so any job there is left alone.", len(refused), len(asked), strings.Join(refused, ", "))
-	}
-
-	return result, nil
+	return listCloudRunResources(
+		ctx, scope, cfg, gcpCfg, "job", "jobs",
+		client.ListLocations,
+		client.ListJobs,
+		func(j CloudRunJob) cloudRunItem {
+			return cloudRunItem{name: j.Name, created: j.Created, labels: j.Labels}
+		},
+	)
 }
 
 // deleteCloudRunJob deletes one job by its full name.
@@ -188,10 +130,9 @@ func (c cloudRunJobsClient) ListJobs(ctx context.Context, projectID, location st
 			}
 
 			found = append(found, CloudRunJob{
-				Name:     job.Name,
-				Location: location,
-				Created:  created,
-				Labels:   job.Labels,
+				Name:    job.Name,
+				Created: created,
+				Labels:  job.Labels,
 			})
 		}
 		return nil
