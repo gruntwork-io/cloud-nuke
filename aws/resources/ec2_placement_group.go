@@ -49,7 +49,7 @@ func listEC2PlacementGroups(ctx context.Context, client EC2PlacementGroupsAPI, s
 		firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, placementGroup.GroupId, util.ConvertTypesTagsToMap(placementGroup.Tags))
 		if err != nil {
 			logging.Errorf("Unable to retrieve tags for placement group %s: %v", aws.ToString(placementGroup.GroupName), err)
-			return nil, err
+			continue
 		}
 
 		if cfg.ShouldInclude(config.ResourceValue{
