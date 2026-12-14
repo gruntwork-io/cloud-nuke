@@ -40,12 +40,7 @@ A cloud driver is a separate program that lists and deletes one cloud's resource
 CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
 ```
 
-A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently:
-
-- `IdentifyByName` reports a type the driver identifies by ARN by its name.
-- `NameFromTag` matches `names_regex` on a tag's value.
-- `Global` lists a type that lives in no region.
-- `SkipUndeletable` leaves out what the driver says AWS refuses to delete, as cloud-nuke's own code leaves out default parameter groups. Without it, such a resource is listed and its delete fails, as a termination-protected stack's does.
+A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently. [Adding or Moving a Type](#adding-or-moving-a-type) lists every option.
 
 A delete the driver says something still depends on warns, a throttled one pauses the run, and any other failure keeps AWS's error code, so a service control policy's deny warns or fails as it does through cloud-nuke's own code. Some results still differ:
 
@@ -65,6 +60,59 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A delete carries the uid and creation time its list read, so a resource replaced by another of the same name since the list is left alone and its delete fails.
 - An Amazon Managed Service for Prometheus workspace is listed whatever its status, where cloud-nuke's own code lists only active ones.
 - A Route 53 hosted zone is reported by its zone ID, such as `Z0123456789`, where cloud-nuke's own code reports `/hostedzone/Z0123456789|example.com.`.
+
+### Adding or Moving a Type
+
+Find the case that fits the type:
+
+1. The driver lists and deletes it, its resources carry tags, and cloud-nuke needs nothing special for it. Write no code: it is already a generic type. With the driver set, `aws --list-resource-types` shows it, named as [Generic Types](#generic-types) describes.
+2. It needs a stable cloud-nuke name, its own config section, or a rule, such as skipping a default, naming from a tag or deleting another resource first. Wrap a cloud-nuke resource in `resources.DriverBacked(resource, driverType, options...)` in [`aws/resource_registry.go`](../aws/resource_registry.go), with the options in the table below. To move a type cloud-nuke already has, that line is the only change. A type new to cloud-nuke also needs its file in `aws/resources/`, which gives its name, batch size, config section, and the list and delete that run without a driver, and a field in `config.Config` in `config/config.go`, added to `allResourceTypes` too. Its place in the registry sets when it is deleted. When no option covers a rule, add one to `aws/resources/driver_backed.go`, with a test against the stand-in driver in `driver_backed_test.go`.
+3. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry and add its driver type to `nativeDriverTypes` so no generic type takes it too. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only`.
+
+The options:
+
+| Option | What it does | Example |
+|---|---|---|
+| `AlsoList(types...)` | Lists the resources of more driver types as resources of this one. | `cloudwatch-alarm` |
+| `DefaultsBy(flag, path, skipNormally)` | When `flag` finds `default_only` set, keeps only resources whose property at `path` is true; with `skipNormally`, any other run leaves those out. | `vpc` |
+| `DefaultsByVPC(flag)` | When `flag` finds `default_only` set, keeps only resources that reference a default VPC. | `nat-gateway` |
+| `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. | `secrets-manager` |
+| `IdentifyByProperty(paths...)` | Reports a resource by these properties joined by `:`. The delete still uses the driver's ID. | `ec2-keypairs` |
+| `NoName()` | Has `names_regex` match an empty name. | `ebs-snapshot` |
+| `JoinedIdentity(sep, paths...)` | Reports a resource by these properties joined by `sep`, and has `names_regex` match the same. | `event-bridge-rule` |
+| `SkipTypeWhenSet(type, path)` | Leaves out a resource of `type`, one `AlsoList` lists, whose property at `path` is set. | `elasticache` |
+| `SkipWhenNamedBy(type, path, condPath, condValue)` | Leaves out a resource whose identifier a resource of `type` in the same region holds at `path`, when that resource's `condPath` is `condValue`. | `ec2-dhcp-option` |
+| `NameFromTagOrName(key)` | Has `names_regex` match the tag `key`, or the name when the tag is missing. | `network-firewall` |
+| `SkipWhenMatches(path, pattern)` | Leaves out a resource whose property at `path` matches `pattern`. | `iam-role` |
+| `SkipWhenSet(path)` | Leaves out a resource whose property at `path` is set and not empty. | `acm` |
+| `SkipWhenReferencedBy(type)` | Leaves out a resource that a resource of `type` in the same region references. | `network-firewall-policy` |
+| `FirstSeenAge()` | Dates a resource the driver reports no creation time for by its `cloud-nuke-first-seen` tag, which the first run that sees it stamps through the driver. | `sns-topic` |
+| `FirstSeenAgeFromNextRun()` | Dates as `FirstSeenAge` does, and leaves a resource out of the run that stamps it. | `ecs-cluster` |
+| `NameFromProperty(path)` | Has `names_regex` match the property at `path`. | `sqs` |
+| `NameFromPropertyWithout(path, prefix)` | Has `names_regex` match the property at `path` without `prefix`. | `oidc-provider` |
+| `OnlyWhen(path, values...)` | Lists a resource only when its property at `path` is one of `values`. | `grafana` |
+| `SkipWhen(path, values...)` | Leaves out a resource whose property at `path` is one of `values`. | `rds-cluster-snapshot` |
+| `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted. A failure there is logged and the delete goes on. | `ec2` |
+| `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`. | `security-group` |
+| `LiftProtections()` | Has the delete first turn off the protections the driver can lift. | `dynamodb` |
+| `Global()` | Lists the type once, in the global scope, rather than in each region. | `route53-cidr-collection` |
+| `IdentifyByName()` | Reports a resource by its name. The delete still uses the driver's ID. | `cloudformation-stack` |
+| `NameFromTag(key)` | Has `names_regex` match the tag `key`. | `egress-only-internet-gateway` |
+| `SkipUndeletable()` | Leaves out a resource the driver says AWS refuses to delete, unless `LiftProtections` can lift what blocks it. Without it, such a resource is listed and its delete fails. | `rds-parameter-group` |
+
+To prove a move, in a sandbox account:
+
+1. List the type with cloud-nuke's own code and through the driver, and compare the identifiers and their count:
+
+   ```bash
+   go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
+   CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
+   ```
+
+2. Run both again with a `--config` whose `names_regex` matches a name, and check that both list the same resources.
+3. Delete a test resource through the driver, with `aws` and a `--config` that matches only it, and list again to see it gone.
+
+Where the two differ, add the option that matches cloud-nuke's own code, or write the difference in the list of result differences above. A type that no run has deleted through the driver stays on cloud-nuke's own code.
 
 ### Generic Types
 
