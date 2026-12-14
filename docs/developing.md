@@ -60,6 +60,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A delete carries the uid and creation time its list read, so a resource replaced by another of the same name since the list is left alone and its delete fails.
 - An Amazon Managed Service for Prometheus workspace is listed whatever its status, where cloud-nuke's own code lists only active ones.
 - A Route 53 hosted zone is reported by its zone ID, such as `Z0123456789`, where cloud-nuke's own code reports `/hostedzone/Z0123456789|example.com.`.
+- A Route 53 traffic policy is deleted with all its versions in one run, where cloud-nuke's own code deletes its latest version each run.
 
 ### Adding or Moving a Type
 

@@ -70,7 +70,7 @@ func globalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewOIDCProviders(), "AWS::IAM::OIDCProvider", resources.Global(), resources.NameFromPropertyWithout("Url", "https://")),
 		resources.DriverBacked(resources.NewRoute53HostedZone(), "AWS::Route53::HostedZone", resources.Global(), resources.SkipUndeletable()),
 		resources.DriverBacked(resources.NewRoute53CidrCollections(), "AWS::Route53::CidrCollection", resources.Global()),
-		resources.NewRoute53TrafficPolicies(),
+		resources.DriverBacked(resources.NewRoute53TrafficPolicies(), "AWS::Route53::TrafficPolicy", resources.Global(), resources.IdentifyByProperty("Id", "Version")),
 		resources.DriverBacked(resources.NewS3MultiRegionAccessPoints(), "AWS::S3::MultiRegionAccessPoint", resources.Global()),
 		resources.DriverBacked(resources.NewS3Buckets(), "AWS::S3::Bucket", resources.Global()),
 	}
@@ -242,7 +242,6 @@ var nativeDriverTypes = map[string]bool{
 	"AWS::Macie::Member":               true,
 	"AWS::Macie::Session":              true,
 	"AWS::OpenSearchService::Domain":   true,
-	"AWS::Route53::TrafficPolicy":      true,
 	"AWS::S3ObjectLambda::AccessPoint": true,
 	"AWS::Scheduler::Schedule":         true,
 	"AWS::SecurityHub::Hub":            true,
