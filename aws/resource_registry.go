@@ -237,6 +237,7 @@ var nativeDriverTypes = map[string]bool{
 	"AWS::EC2::PlacementGroup":         true,
 	"AWS::IAM::ServiceLinkedRole":      true,
 	"AWS::KMS::Key":                    true,
+	"AWS::Lambda::Layer":               true,
 	"AWS::Lambda::LayerVersion":        true,
 	"AWS::Macie::Member":               true,
 	"AWS::Macie::Session":              true,
