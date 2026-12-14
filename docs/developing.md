@@ -113,7 +113,7 @@ To prove a move, in a sandbox account:
 2. Run both again with a `--config` whose `names_regex` matches a name, and check that both list the same resources.
 3. Delete a test resource through the driver, with `aws` and a `--config` that matches only it, and list again to see it gone.
 
-Where the two differ, add the option that matches cloud-nuke's own code, or write the difference in the list of result differences above. A type that no run has deleted through the driver stays on cloud-nuke's own code.
+Where the two differ, add the option that matches cloud-nuke's own code, or write the difference in the list of result differences above. A type that no run has deleted through the driver stays on cloud-nuke's own code. App Runner services and S3 Object Lambda access points are the exception: AWS has closed both to new customers, so no test resource can be made. Their lists were compared, and a delete of a missing one through the driver answered already gone, but no run has deleted one.
 
 ### Generic Types
 

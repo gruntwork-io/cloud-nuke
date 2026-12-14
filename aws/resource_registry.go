@@ -94,7 +94,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewApiGateway(), "AWS::ApiGateway::RestApi", resources.AlsoDelete("AWS::ApiGateway::BasePathMapping")),
 		resources.DriverBacked(resources.NewApiGatewayV2(), "AWS::ApiGatewayV2::Api", resources.AlsoDelete("AWS::ApiGatewayV2::ApiMapping")),
 		resources.DriverBacked(resources.NewASGroups(), "AWS::AutoScaling::AutoScalingGroup"),
-		resources.NewAppRunnerService(),
+		resources.DriverBacked(resources.NewAppRunnerService(), "AWS::AppRunner::Service"),
 		resources.DriverBacked(resources.NewBackupPlan(), "AWS::Backup::BackupPlan", resources.NameFromProperty("BackupPlan.BackupPlanName"), resources.AlsoDelete("AWS::Backup::BackupSelection")),
 		resources.DriverBacked(resources.NewBackupVault(), "AWS::Backup::BackupVault", resources.SkipUndeletable(), resources.SkipWhenMatches("BackupVaultName", "(?i)^default$")),
 		resources.DriverBacked(resources.NewManagedPrometheus(), "AWS::APS::Workspace", resources.IdentifyByProperty("WorkspaceId"), resources.NameFromProperty("Alias")),
@@ -168,7 +168,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewRedshiftSnapshotCopyGrants(), "AWS::Redshift::SnapshotCopyGrant", resources.IdentifyByName()),
 		resources.DriverBacked(resources.NewResourceShares(), "AWS::RAM::ResourceShare"),
 		resources.DriverBacked(resources.NewS3AccessPoints(), "AWS::S3::AccessPoint"),
-		resources.NewS3ObjectLambdaAccessPoints(),
+		resources.DriverBacked(resources.NewS3ObjectLambdaAccessPoints(), "AWS::S3ObjectLambda::AccessPoint"),
 		resources.DriverBacked(resources.NewSageMakerNotebookInstances(), "AWS::SageMaker::NotebookInstance", resources.IdentifyByName()),
 		resources.DriverBacked(resources.NewSageMakerStudio(), "AWS::SageMaker::Domain"),
 		resources.DriverBacked(resources.NewSageMakerEndpoint(), "AWS::SageMaker::Endpoint", resources.IdentifyByName()),
@@ -232,19 +232,17 @@ func regionalResources() []resources.AwsResource {
 // nativeDriverTypes are the driver types that cloud-nuke's own code, not the driver, lists and
 // deletes for one of the types above, which no generic resource type takes as well.
 var nativeDriverTypes = map[string]bool{
-	"AWS::AppRunner::Service":          true,
-	"AWS::EC2::NetworkInterface":       true,
-	"AWS::EC2::PlacementGroup":         true,
-	"AWS::IAM::ServiceLinkedRole":      true,
-	"AWS::KMS::Key":                    true,
-	"AWS::Lambda::Layer":               true,
-	"AWS::Lambda::LayerVersion":        true,
-	"AWS::Macie::Member":               true,
-	"AWS::Macie::Session":              true,
-	"AWS::OpenSearchService::Domain":   true,
-	"AWS::S3ObjectLambda::AccessPoint": true,
-	"AWS::Scheduler::Schedule":         true,
-	"AWS::SecurityHub::Hub":            true,
+	"AWS::EC2::NetworkInterface":     true,
+	"AWS::EC2::PlacementGroup":       true,
+	"AWS::IAM::ServiceLinkedRole":    true,
+	"AWS::KMS::Key":                  true,
+	"AWS::Lambda::Layer":             true,
+	"AWS::Lambda::LayerVersion":      true,
+	"AWS::Macie::Member":             true,
+	"AWS::Macie::Session":            true,
+	"AWS::OpenSearchService::Domain": true,
+	"AWS::Scheduler::Schedule":       true,
+	"AWS::SecurityHub::Hub":          true,
 }
 
 // genericResources returns a generic resource type for each generic driver type in the global
