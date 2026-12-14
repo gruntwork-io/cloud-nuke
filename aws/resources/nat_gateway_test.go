@@ -2,13 +2,16 @@ package resources
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	smithy "github.com/aws/smithy-go"
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/resource"
 	"github.com/stretchr/testify/require"
@@ -20,9 +23,24 @@ type mockNatGatewayClient struct {
 	describeCalls              int
 	DeleteNatGatewayOutput     ec2.DeleteNatGatewayOutput
 	DescribeVpcsOutput         ec2.DescribeVpcsOutput
+	// KnownNatGatewayIds, when set, makes DescribeNatGateways fail as AWS does
+	// if NatGatewayIds names an ID outside this list.
+	KnownNatGatewayIds []string
+	lastDescribeInput  *ec2.DescribeNatGatewaysInput
 }
 
 func (m *mockNatGatewayClient) DescribeNatGateways(ctx context.Context, params *ec2.DescribeNatGatewaysInput, optFns ...func(*ec2.Options)) (*ec2.DescribeNatGatewaysOutput, error) {
+	m.lastDescribeInput = params
+	if m.KnownNatGatewayIds != nil {
+		for _, id := range params.NatGatewayIds {
+			if !slices.Contains(m.KnownNatGatewayIds, id) {
+				return nil, &smithy.GenericAPIError{
+					Code:    "NatGatewayNotFound",
+					Message: fmt.Sprintf("The Nat gateway %s was not found", id),
+				}
+			}
+		}
+	}
 	if len(m.DescribeNatGatewaysOutputs) > 0 {
 		idx := m.describeCalls
 		m.describeCalls++
@@ -121,4 +139,21 @@ func TestWaitForNatGatewaysDeleted(t *testing.T) {
 	err := waitForNatGatewaysDeleted(context.Background(), mock, []string{"ngw-1"})
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, mock.describeCalls, 2)
+}
+
+func TestWaitForNatGatewaysDeletedWhenAwsForgotOne(t *testing.T) {
+	t.Parallel()
+
+	// AWS still knows ngw-1 as deleted but no longer knows ngw-gone at all.
+	mock := &mockNatGatewayClient{KnownNatGatewayIds: []string{"ngw-1"}}
+
+	err := waitForNatGatewaysDeleted(context.Background(), mock, []string{"ngw-1", "ngw-gone"})
+	require.NoError(t, err)
+
+	require.NotNil(t, mock.lastDescribeInput)
+	require.Empty(t, mock.lastDescribeInput.NatGatewayIds)
+	require.Contains(t, mock.lastDescribeInput.Filter, types.Filter{
+		Name:   aws.String("nat-gateway-id"),
+		Values: []string{"ngw-1", "ngw-gone"},
+	})
 }
