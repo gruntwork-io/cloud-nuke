@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -273,7 +274,7 @@ func TestNukeDefersTheTargetAProviderMarkedLast(t *testing.T) {
 	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
 		Parallelism:   10,
 		BatchPause:    time.Nanosecond,
-		ThrottlePause: time.Nanosecond,
+		ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector()))
 
 	// Everything in sub-a is deleted before anything in sub-b, because sub-b
@@ -352,7 +353,7 @@ func TestTwoTargetsSharingALabelAreNotMerged(t *testing.T) {
 	assert.Equal(t, 4, found.TotalResourceCount(), "two subscriptions, two widgets each")
 
 	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector()))
 
 	// Every widget is deleted exactly once.
@@ -419,7 +420,7 @@ func TestNukeStillDeletesWhatAVerifierCouldNotConfirm(t *testing.T) {
 	assert.False(t, rec.found[0].Nukable)
 
 	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector()))
 
 	// It is deleted anyway, which is what cloud-nuke has always done.
@@ -489,7 +490,7 @@ func TestNukeFollowsRegistryOrderWhateverOrderTheScanFinishedIn(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector()))
 
 	// The network listed first and must still be deleted last, because the
@@ -510,7 +511,7 @@ func TestNukeAggregatesEveryResourceTypesFailure(t *testing.T) {
 	require.NoError(t, err)
 
 	err = NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector())
 
 	// Both failures survive, named by target and resource type, and the
@@ -611,7 +612,7 @@ func TestNukeRefusesToStrandFindingsOutsideItsTargets(t *testing.T) {
 	found.Targets = []Target{{ID: "sub-a"}}
 
 	err = NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `found resources in "sub-b"`)
@@ -641,7 +642,7 @@ func TestScanObeysTheResourceTypeFilterAndNukeDeletesOnlyWhatItKept(t *testing.T
 	assert.ElementsMatch(t, []string{"instance", "subnet"}, reported)
 
 	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector()))
 
 	assert.Equal(t, []string{"instance-1", "subnet-1"}, p.deleteOrder)
@@ -771,16 +772,93 @@ func TestNukeWaitsOutAThrottleAndStillDeletesTheRest(t *testing.T) {
 	require.NoError(t, err)
 
 	err = NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector())
 
-	// A throttle is waited out rather than recorded as a failure, so the run
-	// reports no error. Both subscriptions lose their second widget; the first
-	// is the one the rate limit swallowed, which is a known gap in the engine
-	// it inherited and the reason this test exists to describe it.
+	// The widget the rate limit refused is deleted in the next round, so the
+	// run reports no error and each widget is reported once, as deleted.
 	require.NoError(t, err)
-	assert.Equal(t, []string{"sub-a-widget-2"}, p.clients["sub-a"].deleted)
-	assert.Equal(t, []string{"sub-b-widget-2"}, p.clients["sub-b"].deleted)
+	assert.ElementsMatch(t, []string{"sub-a-widget-1", "sub-a-widget-2"}, p.clients["sub-a"].deleted)
+	assert.ElementsMatch(t, []string{"sub-b-widget-1", "sub-b-widget-2"}, p.clients["sub-b"].deleted)
+	require.Len(t, rec.gone, 4)
+	for _, d := range rec.gone {
+		assert.True(t, d.Success, d.Identifier)
+	}
+}
+
+func TestNukeRetriesWhatADependentBlockedOnceItIsGone(t *testing.T) {
+	t.Parallel()
+
+	// The first widget cannot go while the second, which the round deletes
+	// after it, still exists.
+	p := newFakeProvider()
+	p.deleteErr = func(id string) error {
+		if id != "sub-a-widget-1" {
+			return nil
+		}
+		c := p.clients["sub-a"]
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !slices.Contains(c.deleted, "sub-a-widget-2") {
+			return errors.New("widget-2 still uses it")
+		}
+		return nil
+	}
+	rec := &recorder{}
+
+	found, err := Scan(context.Background(), p, ScanRequest{Include: func(string) bool { return true }}, rec.collector())
+	require.NoError(t, err)
+
+	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
+	}, rec.collector()))
+
+	assert.Equal(t, []string{"sub-a-widget-2", "sub-a-widget-1"}, p.clients["sub-a"].deleted)
+	require.Len(t, rec.gone, 4)
+	for _, d := range rec.gone {
+		assert.True(t, d.Success, d.Identifier)
+	}
+}
+
+func TestNukeStopsRetryingWhenARoundDeletesNothing(t *testing.T) {
+	t.Parallel()
+
+	p := newFakeProvider()
+	var mu sync.Mutex
+	tries := map[string]int{}
+	p.deleteErr = func(id string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		tries[id]++
+		if id == "sub-a-widget-1" {
+			return errors.New("protected")
+		}
+		return nil
+	}
+	rec := &recorder{}
+
+	found, err := Scan(context.Background(), p, ScanRequest{Include: func(string) bool { return true }}, rec.collector())
+	require.NoError(t, err)
+
+	err = NukeAll(context.Background(), p, found, NukeRequest{
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
+	}, rec.collector())
+
+	// The first round deleted three widgets, so the second retried the fourth,
+	// deleted nothing, and ended the run with the failure reported once.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "[sub-a] fake-widget:")
+	assert.Contains(t, err.Error(), "sub-a-widget-1: protected")
+	assert.Equal(t, 2, tries["sub-a-widget-1"])
+	require.Len(t, rec.gone, 4)
+	failed := 0
+	for _, d := range rec.gone {
+		if !d.Success {
+			failed++
+			assert.Equal(t, "sub-a-widget-1", d.Identifier)
+		}
+	}
+	assert.Equal(t, 1, failed)
 }
 
 func TestNukeSplitsIntoBatchesOfTheResourcesMaxSize(t *testing.T) {
@@ -794,7 +872,7 @@ func TestNukeSplitsIntoBatchesOfTheResourcesMaxSize(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector()))
 
 	// Two identifiers per target at a batch size of one is two batches each,
@@ -831,7 +909,7 @@ func TestNukeReportsAFailureThatSharedItsBatchWithARateLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	err = NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector())
 
 	require.Error(t, err)
@@ -978,7 +1056,7 @@ func TestNukeRefusesTwoTargetsThatShareAnID(t *testing.T) {
 	found.Targets = append(found.Targets, Target{ID: "sub-a", Label: "sub-a"})
 
 	err = NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector())
 
 	require.Error(t, err)
@@ -1041,7 +1119,7 @@ func TestNukeKeepsAPermanentFailureNestedInsideARateLimitedBatch(t *testing.T) {
 	require.NoError(t, err)
 
 	err = NukeAll(context.Background(), p, found, NukeRequest{
-		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond,
+		BatchPause: time.Nanosecond, ThrottlePause: time.Nanosecond, RetryPause: time.Nanosecond,
 	}, rec.collector())
 
 	require.Error(t, err)
