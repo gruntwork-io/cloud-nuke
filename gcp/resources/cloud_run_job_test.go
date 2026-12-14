@@ -15,11 +15,8 @@ import (
 )
 
 type fakeCloudRunJobs struct {
-	locations    []string
-	locationsErr error
-
+	locations []string
 	jobs      map[string][]CloudRunJob
-	refuse    map[string]error
 	onList    func(location string) error
 	deleteErr error
 
@@ -28,9 +25,6 @@ type fakeCloudRunJobs struct {
 }
 
 func (f *fakeCloudRunJobs) ListLocations(ctx context.Context, projectID string) ([]string, error) {
-	if f.locationsErr != nil {
-		return nil, f.locationsErr
-	}
 	return f.locations, nil
 }
 
@@ -40,9 +34,6 @@ func (f *fakeCloudRunJobs) ListJobs(ctx context.Context, projectID, location str
 		if err := f.onList(location); err != nil {
 			return nil, err
 		}
-	}
-	if err, refused := f.refuse[location]; refused {
-		return nil, err
 	}
 	return f.jobs[location], nil
 }
@@ -66,217 +57,68 @@ func TestCloudRunJobs_ResourceName(t *testing.T) {
 	assert.Equal(t, "cloud-run-job", NewCloudRunJobs().ResourceName())
 }
 
-func TestListCloudRunJobsAsksOnlyTheRegionsTheFilterAllows(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		name  string
-		cfg   GcpConfig
-		asked []string
-		kept  []string
-	}{
-		{
-			name:  "no filter asks every region",
-			cfg:   GcpConfig{ProjectID: "p"},
-			asked: []string{"us-central1", "europe-west4"},
-			kept: []string{
-				"projects/p/locations/us-central1/jobs/one",
-				"projects/p/locations/europe-west4/jobs/two",
-			},
-		},
-		{
-			name:  "a region asks only its own",
-			cfg:   GcpConfig{ProjectID: "p", Locations: []string{"europe-west4"}},
-			asked: []string{"europe-west4"},
-			kept:  []string{"projects/p/locations/europe-west4/jobs/two"},
-		},
-		{
-			name:  "an exclusion skips its own",
-			cfg:   GcpConfig{ProjectID: "p", ExcludeLocations: []string{"europe-west4"}},
-			asked: []string{"us-central1"},
-			kept:  []string{"projects/p/locations/us-central1/jobs/one"},
-		},
-		{
-			name: "exclusion beats inclusion",
-			cfg: GcpConfig{
-				ProjectID:        "p",
-				Locations:        []string{"us-central1", "europe-west4"},
-				ExcludeLocations: []string{"us-central1"},
-			},
-			asked: []string{"europe-west4"},
-			kept:  []string{"projects/p/locations/europe-west4/jobs/two"},
-		},
-		{
-			name:  "a region is matched however it is typed",
-			cfg:   GcpConfig{ProjectID: "p", Locations: []string{"EUROPE-WEST4"}},
-			asked: []string{"europe-west4"},
-			kept:  []string{"projects/p/locations/europe-west4/jobs/two"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			client := &fakeCloudRunJobs{
-				locations: []string{"us-central1", "europe-west4"},
-				jobs: map[string][]CloudRunJob{
-					"us-central1":  {jobIn("us-central1", "one")},
-					"europe-west4": {jobIn("europe-west4", "two")},
-				},
-			}
-
-			identifiers, err := listCloudRunJobs(context.Background(), client,
-				resource.Scope{ProjectID: "p"}, config.ResourceType{}, tc.cfg)
-			require.NoError(t, err)
-
-			kept := make([]string, 0, len(identifiers))
-			for _, id := range identifiers {
-				kept = append(kept, *id)
-			}
-			assert.ElementsMatch(t, tc.kept, kept)
-			assert.ElementsMatch(t, tc.asked, client.asked)
-		})
-	}
-}
-
-func TestListCloudRunJobsAsksNothingWhenTheFilterRulesOutEveryRegion(t *testing.T) {
-	t.Parallel()
-
-	client := &fakeCloudRunJobs{locations: []string{"us-central1"}}
-
-	identifiers, err := listCloudRunJobs(context.Background(), client,
-		resource.Scope{ProjectID: "p"}, config.ResourceType{},
-		GcpConfig{ProjectID: "p", Locations: []string{"asia-northeast1"}})
-	require.NoError(t, err)
-
-	assert.Empty(t, identifiers)
-	assert.Empty(t, client.asked)
-}
-
-func TestListCloudRunJobsKeepsGoingWhenOneRegionRefuses(t *testing.T) {
-	t.Parallel()
-
-	client := &fakeCloudRunJobs{
-		locations: []string{"us-central1", "europe-west4"},
-		jobs: map[string][]CloudRunJob{
-			"europe-west4": {jobIn("europe-west4", "two")},
-		},
-		refuse: map[string]error{"us-central1": errors.New("permission denied")},
-	}
-
-	identifiers, err := listCloudRunJobs(context.Background(), client,
-		resource.Scope{ProjectID: "p"}, config.ResourceType{}, GcpConfig{ProjectID: "p"})
-	require.NoError(t, err)
-
-	require.Len(t, identifiers, 1)
-	assert.Equal(t, "projects/p/locations/europe-west4/jobs/two", *identifiers[0])
-}
-
-func TestListCloudRunJobsFailsWhenEveryRegionRefuses(t *testing.T) {
-	t.Parallel()
-
-	sentinel := errors.New("permission denied")
-	client := &fakeCloudRunJobs{
-		locations: []string{"us-central1", "europe-west4"},
-		refuse: map[string]error{
-			"us-central1":  errors.New("region unavailable"),
-			"europe-west4": sentinel,
-		},
-	}
-
-	_, err := listCloudRunJobs(context.Background(), client,
-		resource.Scope{ProjectID: "p"}, config.ResourceType{}, GcpConfig{ProjectID: "p"})
-	require.Error(t, err)
-	require.ErrorIs(t, err, sentinel)
-	assert.Contains(t, err.Error(), "any of the 2 regions")
-}
-
-func TestListCloudRunJobsReportsALocationFailure(t *testing.T) {
-	t.Parallel()
-
-	client := &fakeCloudRunJobs{locationsErr: errors.New("run.googleapis.com is not enabled")}
-
-	_, err := listCloudRunJobs(context.Background(), client,
-		resource.Scope{ProjectID: "p"}, config.ResourceType{}, GcpConfig{ProjectID: "p"})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "is not enabled")
-}
-
-func TestListCloudRunJobsFiltersOnTheShortNameAndKeepsTheFullOne(t *testing.T) {
-	t.Parallel()
-
-	client := &fakeCloudRunJobs{
-		locations: []string{"us-central1"},
-		jobs: map[string][]CloudRunJob{
-			"us-central1": {jobIn("us-central1", "keep-me"), jobIn("us-central1", "drop-me")},
-		},
-	}
-
-	byName := config.ResourceType{IncludeRule: config.FilterRule{
-		NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^keep-")}},
-	}}
-	identifiers, err := listCloudRunJobs(context.Background(), client,
-		resource.Scope{ProjectID: "p"}, byName, GcpConfig{ProjectID: "p"})
-	require.NoError(t, err)
-
-	require.Len(t, identifiers, 1)
-	assert.Equal(t, "projects/p/locations/us-central1/jobs/keep-me", *identifiers[0])
-}
-
-func TestListCloudRunJobsFiltersOnLabelsAndTime(t *testing.T) {
+// listCloudRunResources scenarios are covered in cloud_run_test.go; this test
+// checks that listCloudRunJobs wires locations, jobs, and each CloudRunJob
+// field (name, labels, creation time) into the shared helper.
+func TestListCloudRunJobsWiresRegionNameLabelAndTimeFilters(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	labelled := jobIn("us-central1", "keep-me")
-	labelled.Labels = map[string]string{"env": "test"}
-	labelled.Created = now
-	plain := jobIn("us-central1", "drop-me")
-	plain.Created = now
+	old := now.Add(-48 * time.Hour)
+
+	keep := jobIn("us-central1", "keep-old")
+	keep.Labels = map[string]string{"env": "test"}
+	keep.Created = old
+
+	wrongName := jobIn("us-central1", "drop-old")
+	wrongName.Labels = map[string]string{"env": "test"}
+	wrongName.Created = old
+
+	wrongLabel := jobIn("us-central1", "keep-prod")
+	wrongLabel.Labels = map[string]string{"env": "prod"}
+	wrongLabel.Created = old
+
+	tooNew := jobIn("us-central1", "keep-new")
+	tooNew.Labels = map[string]string{"env": "test"}
+	tooNew.Created = now
+
+	undated := jobIn("us-central1", "keep-undated")
+	undated.Labels = map[string]string{"env": "test"}
+
+	otherRegion := jobIn("europe-west4", "keep-other")
+	otherRegion.Labels = map[string]string{"env": "test"}
+	otherRegion.Created = old
 
 	client := &fakeCloudRunJobs{
-		locations: []string{"us-central1"},
-		jobs:      map[string][]CloudRunJob{"us-central1": {labelled, plain}},
-	}
-
-	byLabel := config.ResourceType{IncludeRule: config.FilterRule{
-		Tags: map[string]config.Expression{"env": {RE: *regexp.MustCompile("^test$")}},
-	}}
-	identifiers, err := listCloudRunJobs(context.Background(), client,
-		resource.Scope{ProjectID: "p"}, byLabel, GcpConfig{ProjectID: "p"})
-	require.NoError(t, err)
-	require.Len(t, identifiers, 1)
-	assert.Equal(t, "projects/p/locations/us-central1/jobs/keep-me", *identifiers[0])
-
-	// Verify the eligible older job stays while both the recent job and an
-	// undated job are excluded under a time filter.
-	old := jobIn("us-central1", "old-one")
-	old.Created = now.Add(-48 * time.Hour)
-	undated := jobIn("us-central1", "no-time")
-	aged := &fakeCloudRunJobs{
-		locations: []string{"us-central1"},
-		jobs:      map[string][]CloudRunJob{"us-central1": {labelled, old, undated}},
+		locations: []string{"us-central1", "europe-west4"},
+		jobs: map[string][]CloudRunJob{
+			"us-central1":  {keep, wrongName, wrongLabel, tooNew, undated},
+			"europe-west4": {otherRegion},
+		},
 	}
 
 	cutoff := now.Add(-time.Hour)
-	byTime := config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}
-	identifiers, err = listCloudRunJobs(context.Background(), aged,
-		resource.Scope{ProjectID: "p"}, byTime, GcpConfig{ProjectID: "p"})
+	filter := config.ResourceType{
+		IncludeRule: config.FilterRule{
+			NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^keep-")}},
+			Tags:        map[string]config.Expression{"env": {RE: *regexp.MustCompile("^test$")}},
+		},
+		ExcludeRule: config.FilterRule{
+			TimeAfter: &cutoff,
+		},
+	}
+
+	identifiers, err := listCloudRunJobs(
+		context.Background(),
+		client,
+		resource.Scope{ProjectID: "p"},
+		filter,
+		GcpConfig{ProjectID: "p", Locations: []string{"us-central1"}},
+	)
 	require.NoError(t, err)
+	assert.Equal(t, []string{"us-central1"}, client.asked)
 	require.Len(t, identifiers, 1)
-	assert.Equal(t, "projects/p/locations/us-central1/jobs/old-one", *identifiers[0])
-}
-
-func TestListCloudRunJobsStopsOnCancellation(t *testing.T) {
-	t.Parallel()
-
-	client := &fakeCloudRunJobs{locations: []string{"us-central1", "europe-west4"}}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	_, err := listCloudRunJobs(ctx, client,
-		resource.Scope{ProjectID: "p"}, config.ResourceType{}, GcpConfig{ProjectID: "p"})
-	require.ErrorIs(t, err, context.Canceled)
-	assert.Empty(t, client.asked)
+	assert.Equal(t, "projects/p/locations/us-central1/jobs/keep-old", *identifiers[0])
 }
 
 func TestListCloudRunJobsReturnsCancellationOnFinalRegion(t *testing.T) {
