@@ -63,8 +63,15 @@ func throughDriver(name string, batch int, configGetter func(config.Config) conf
 					logging.Debugf("Skipping %s: its name is one the type leaves out", one.NativeID)
 					continue
 				}
+				at := o.timeOf(one)
+				if at == nil && o.firstSeen {
+					if at, err = firstSeen(ctx, d, one); err != nil {
+						logging.Warnf("Skipping %s: %v", one.NativeID, err)
+						continue
+					}
+				}
 				name := o.nameOf(one)
-				if !cfg.ShouldInclude(config.ResourceValue{Name: &name, Time: o.timeOf(one), Tags: one.Tags}) {
+				if !cfg.ShouldInclude(config.ResourceValue{Name: &name, Time: at, Tags: one.Tags}) {
 					continue
 				}
 				ident := o.identOf(one)

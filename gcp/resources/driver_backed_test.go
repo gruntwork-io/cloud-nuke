@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
 	"github.com/gruntwork-io/cloud-nuke/config"
+	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,6 +153,48 @@ func TestArtifactRegistryLeavesOutTheGCRRepositories(t *testing.T) {
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"projects/p/locations/us/repositories/images", "projects/p/locations/us-central1/repositories/gcr.io-copy"}, ids)
+}
+
+// A Pub/Sub topic, which has no creation time, is dated by its first-seen label in seconds since 1970,
+// as cloud-nuke's own code writes it, and the first run that sees one stamps it through the driver.
+func TestPubSubTopicsAreDatedByTheirFirstSeenLabel(t *testing.T) {
+	const typ = "pubsub.googleapis.com/Topic"
+	threeDaysAgo := strconv.FormatInt(time.Now().Add(-72*time.Hour).Unix(), 10)
+	topic := func(name string, labels map[string]string) clouddriver.Resource {
+		return clouddriver.Resource{NativeID: "projects/p/topics/" + name, Scope: "global", Name: name, Tags: labels, Deletable: true}
+	}
+	fixtures := func() []clouddriver.Resource {
+		return []clouddriver.Resource{
+			topic("old", map[string]string{"cloud-nuke-first-seen": threeDaysAgo}),
+			topic("new", map[string]string{}),
+			topic("corrupt", map[string]string{"cloud-nuke-first-seen": "not-a-number"}),
+			topic("unstampable", map[string]string{}),
+		}
+	}
+	list := func(ctx context.Context, cfg config.ResourceType) []string {
+		r := driverBackedOf(t, NewPubSubTopics(), typ, fixtures(), GcpConfig{}, FirstSeenAge())
+		ids, err := r.GetAndSetIdentifiers(ctx, config.Config{GcpPubSubTopic: cfg})
+		require.NoError(t, err)
+		return ids
+	}
+
+	// A topic whose label does not parse, or that cannot be stamped, is left out.
+	before := time.Now().Unix()
+	require.Equal(t, []string{"projects/p/topics/old", "projects/p/topics/new"}, list(context.Background(), config.ResourceType{}))
+	stamped := regexp.MustCompile(`^//pubsub.googleapis.com/projects/p/topics/new \{"labels":\{"cloud-nuke-first-seen":"(\d+)"\}\}$`).FindStringSubmatch(strings.Join(clouddrivertest.Updated(t), "\n"))
+	require.NotNil(t, stamped, "only the new topic is stamped, in seconds since 1970")
+	at, _ := strconv.ParseInt(stamped[1], 10, 64)
+	require.InDelta(t, before, at, 5)
+
+	// A topic stamped this run counts as seen now, so --older-than keeps it.
+	yesterday := time.Now().Add(-24 * time.Hour)
+	olderThanADay := config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &yesterday}}
+	require.Equal(t, []string{"projects/p/topics/old"}, list(context.Background(), olderThanADay))
+
+	// --exclude-first-seen reads and stamps no label, so a time filter keeps no topic.
+	excluded := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, true)
+	require.Empty(t, list(excluded, olderThanADay))
+	require.Equal(t, []string{""}, clouddrivertest.Updated(t), "no stamp with --exclude-first-seen")
 }
 
 // A type with no location refuses --region through the driver as it does through cloud-nuke's own code.

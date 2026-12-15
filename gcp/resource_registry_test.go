@@ -52,4 +52,6 @@ func TestAMovedGCPTypeListsAndDeletesThroughTheDriver(t *testing.T) {
 	assert.NotContains(t, nativeDriverTypes, "storage.googleapis.com/Bucket")
 	assert.Equal(t, []string{"artifactregistry.googleapis.com/Repository"}, covers["artifact-registry"])
 	assert.NotContains(t, nativeDriverTypes, "artifactregistry.googleapis.com/Repository")
+	assert.Equal(t, []string{"pubsub.googleapis.com/Topic"}, covers["gcp-pubsub-topic"])
+	assert.NotContains(t, nativeDriverTypes, "pubsub.googleapis.com/Topic")
 }

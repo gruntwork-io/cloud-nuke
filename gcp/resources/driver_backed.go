@@ -1,9 +1,13 @@
 package resources
 
 import (
+	"context"
+	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
+	"github.com/gruntwork-io/cloud-nuke/util"
 )
 
 // DriverBackedOption changes how a driver-backed GCP resource type matches cloud-nuke's own code for it.
@@ -20,6 +24,8 @@ type driverOptions struct {
 	locationProp string
 	// skipNamed are the short names of the resources the type leaves out.
 	skipNamed []string
+	// firstSeen dates a resource the driver reports no creation time for by its first-seen label.
+	firstSeen bool
 }
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option
@@ -99,6 +105,39 @@ func LocationFromProperty(path string) DriverBackedOption {
 // out the Artifact Registry repositories gcr.io serves images from.
 func SkipNamed(names ...string) DriverBackedOption {
 	return func(o *driverOptions) { o.skipNamed = append(o.skipNamed, names...) }
+}
+
+// FirstSeenAge dates a resource the driver reports no creation time for by its cloud-nuke-first-seen
+// label, as cloud-nuke's own code dates a Pub/Sub topic. The first run that sees the resource stamps
+// the label through the driver's update of its labels, and counts the resource as seen then.
+// --exclude-first-seen turns the label off, which leaves the resource with no age.
+func FirstSeenAge() DriverBackedOption {
+	return func(o *driverOptions) { o.firstSeen = true }
+}
+
+// firstSeen is when a run first saw one, by its first-seen label, in seconds since 1970, the form
+// cloud-nuke's own code writes, since a label value cannot hold an RFC 3339 time. A resource with no
+// such label is stamped now through the driver. A label that will not parse, or a stamp that fails, is
+// an error, so the run never takes a resource it cannot age for a new one.
+func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resource) (*time.Time, error) {
+	// A run that never set --exclude-first-seen, as a test may not, stamps as one that did not ask.
+	if exclude, _ := util.GetBoolFromContext(ctx, util.ExcludeFirstSeenTagKey); exclude {
+		return nil, nil
+	}
+	if v, ok := one.Tags[util.FirstSeenTagKey]; ok {
+		secs, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("its first-seen label %q does not parse: %w", v, err)
+		}
+		t := time.Unix(secs, 0).UTC()
+		return &t, nil
+	}
+	now := time.Now().UTC()
+	stamp := map[string]any{"labels": map[string]string{util.FirstSeenTagKey: strconv.FormatInt(now.Unix(), 10)}}
+	if err := d.Update(ctx, one, stamp); err != nil {
+		return nil, fmt.Errorf("the cloud driver could not stamp its first-seen label: %w", err)
+	}
+	return &now, nil
 }
 
 // DriverBacked returns r, or, when CLOUD_NUKE_DRIVER_GCP names a cloud driver, a resource of r's

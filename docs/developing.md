@@ -142,6 +142,7 @@ A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_re
 | `IdentifyByName()` | Reports a resource by its short name. The delete still uses the driver's ID. | `gcs-bucket` |
 | `LocationFromProperty(path)` | Has `--region` match the location at `path`, in any case, rather than the driver's scope. A scope the driver cannot read then fails the type whatever `--region` names. The list reads each resource once more. | `gcs-bucket` |
 | `SkipNamed(names...)` | Leaves out a resource whose short name is one of `names`. | `artifact-registry` |
+| `FirstSeenAge()` | Dates a resource the driver reports no creation time for by its `cloud-nuke-first-seen` label, in seconds since 1970, which the first run that sees it stamps through the driver's update of its `labels`. `--exclude-first-seen` turns the label off. | `gcp-pubsub-topic` |
 
 ### Generic Types
 
