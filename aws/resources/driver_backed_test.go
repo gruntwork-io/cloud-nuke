@@ -831,35 +831,44 @@ func TestNamesFromReferencingFailsOnAnUnreadableName(t *testing.T) {
 	require.ErrorContains(t, err, "could not read")
 }
 
-// A run without default_only lists network interfaces through the driver as cloud-nuke's own code
-// lists them: only those of type interface, named by their Name tag. An interface's delete first
-// releases the Elastic IPs of the instance it is attached to, then terminates the instance, and leaves
-// the instance and Elastic IP of an interface the run keeps.
+// Network interfaces list through the driver as cloud-nuke's own code lists them: only those of type
+// interface, named by their Name tag, and, in a run that sets default_only, only those whose VpcId is
+// a default VPC's. An interface's delete first releases the Elastic IPs of the instance it is attached
+// to, then terminates the instance, and leaves the instance and Elastic IP of an interface the run
+// keeps.
 func TestAnInterfaceGoesAfterItsInstanceAndTheInstancesElasticIPs(t *testing.T) {
-	const eni, instance, eip = "AWS::EC2::NetworkInterface", "AWS::EC2::Instance", "AWS::EC2::EIP"
+	const eni, instance, eip, vpc = "AWS::EC2::NetworkInterface", "AWS::EC2::Instance", "AWS::EC2::EIP", "AWS::EC2::VPC"
 	seen := util.FormatTimestamp(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))
 	named := func(name string) map[string]string {
 		return map[string]string{"Name": name, util.FirstSeenTagKey: seen}
 	}
-	ofType := func(typ string) json.RawMessage { return json.RawMessage(`{"InterfaceType":"` + typ + `"}`) }
+	props := func(typ, vpc string) json.RawMessage {
+		return json.RawMessage(`{"InterfaceType":"` + typ + `","VpcId":"` + vpc + `"}`)
+	}
 	web, kept := "aws/"+eni+"/us-east-1/eni-1", "aws/"+eni+"/us-east-1/eni-3"
 	vm, other := "aws/"+instance+"/us-east-1/i-1", "aws/"+instance+"/us-east-1/i-2"
 	address := "aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1"
-	// driverBacked starts the stand-in driver the wrapped type then lists through.
-	driverBacked(t, []clouddriver.Resource{
-		{ID: web, Type: eni, Scope: "us-east-1", Tags: named("web"), Deletable: true, Properties: ofType("interface")},
-		{ID: "aws/" + eni + "/us-east-1/eni-2", Type: eni, Scope: "us-east-1", Tags: named("web"), Deletable: true, Properties: ofType("lambda")},
-		{ID: kept, Type: eni, Scope: "us-east-1", Tags: named("db"), Deletable: true, Properties: ofType("interface")},
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + vpc + "/us-east-1/vpc-def", Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"IsDefault":true}`)},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-mine", Type: vpc, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"IsDefault":false}`)},
+		{ID: web, Type: eni, Scope: "us-east-1", Tags: named("web"), Deletable: true, Properties: props("interface", "vpc-mine")},
+		{ID: "aws/" + eni + "/us-east-1/eni-2", Type: eni, Scope: "us-east-1", Tags: named("web"), Deletable: true, Properties: props("lambda", "vpc-def")},
+		{ID: kept, Type: eni, Scope: "us-east-1", Tags: named("db"), Deletable: true, Properties: props("interface", "vpc-def")},
+		// An interface whose VPC the driver did not report is in no default VPC.
+		{ID: "aws/" + eni + "/us-east-1/eni-4", Type: eni, Scope: "us-east-1", Tags: named("db"), Deletable: true, Properties: json.RawMessage(`{"InterfaceType":"interface"}`)},
 		{ID: vm, Type: instance, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: web, Property: "NetworkInterfaces.NetworkInterfaceId"}}},
 		{ID: other, Type: instance, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: kept, Property: "NetworkInterfaces.NetworkInterfaceId"}}},
 		{ID: address, Type: eip, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: vm, Property: "InstanceId"}}},
 		{ID: "aws/" + eip + "/us-east-1/5.6.7.8|eipalloc-2", Type: eip, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "InstanceId"}}},
-	}, NewNetworkInterface(), eni)
-	r := NativeWhen(NewNetworkInterface(), func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, eni,
-		NameFromTag("Name"), OnlyWhen("InterfaceType", "interface"), FirstSeenAge(), AlsoDelete(eip), AlsoDelete(instance))
-	r.Init(aws.Config{Region: "us-east-1"}, "")
+	}, NewNetworkInterface(), eni, NameFromTag("Name"), OnlyWhen("InterfaceType", "interface"), FirstSeenAge(),
+		DefaultsByVPCProperty(func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, "VpcId"), AlsoDelete(eip), AlsoDelete(instance))
+
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{NetworkInterface: config.EC2ResourceType{DefaultOnly: true}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"eni-3"}, ids, "default_only keeps only an interface in a default VPC")
+
 	cfg := config.Config{NetworkInterface: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^web$")}}}}
-	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	ids, err = r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{"eni-1"}, ids)
 	results, err := r.Nuke(context.Background(), ids)

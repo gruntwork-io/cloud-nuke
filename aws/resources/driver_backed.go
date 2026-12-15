@@ -42,11 +42,13 @@ type driverOptions struct {
 	// alsoList are more driver types whose resources the type lists, reports and deletes as its own.
 	alsoList []string
 	// defaultOnly reads a run's default_only for an EC2 type; defaultProp names the resource's own
-	// property that says it is a default, and byVPC that a default is one in a default VPC.
+	// property that says it is a default, and byVPC that a default is one in a default VPC, which it
+	// names by reference, or by its property at vpcProp when that is set.
 	defaultOnly  func(config.Config) bool
 	defaultProp  string
 	skipDefaults bool
 	byVPC        bool
+	vpcProp      string
 	// usedBy are the driver types whose resources, by referencing one, keep it from being listed.
 	usedBy     []string
 	global     bool
@@ -71,7 +73,7 @@ type namesFrom struct {
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option reads.
 func (o driverOptions) includeProperties() bool {
-	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != ""
+	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != "" || o.vpcProp != ""
 }
 
 // AlsoList lists each of driverTypes too, as resources of the same cloud-nuke type, as cloud-nuke's
@@ -91,6 +93,23 @@ func DefaultsBy(flag func(config.Config) bool, path string, skipNormally bool) D
 // a default VPC, as cloud-nuke's own code keeps only NAT gateways in one.
 func DefaultsByVPC(flag func(config.Config) bool) DriverBackedOption {
 	return func(o *driverOptions) { o.defaultOnly, o.byVPC = flag, true }
+}
+
+// DefaultsByVPCProperty is DefaultsByVPC for a type that names its VPC in the property at path, which
+// the driver does not count as a reference, as cloud-nuke's own code keeps only network interfaces
+// whose VpcId is a default VPC's.
+func DefaultsByVPCProperty(flag func(config.Config) bool, path string) DriverBackedOption {
+	return func(o *driverOptions) { o.defaultOnly, o.byVPC, o.vpcProp = flag, true, path }
+}
+
+// inDefaultVPC says whether one names a VPC of defaults: by its property at o.vpcProp, when set,
+// else by a reference.
+func (o driverOptions) inDefaultVPC(one clouddriver.Resource, defaults map[string]bool) bool {
+	if o.vpcProp != "" {
+		v, _ := one.Property(o.vpcProp).(string)
+		return v != "" && defaults[v]
+	}
+	return slices.ContainsFunc(one.References, func(ref clouddriver.Reference) bool { return defaults[ref.ID] })
 }
 
 // TimeFromProperty dates a resource by the time at path in its description when it has one, else by
@@ -452,7 +471,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 						continue
 					}
 				}
-				if defaultVPCs != nil && !slices.ContainsFunc(one.References, func(ref clouddriver.Reference) bool { return defaultVPCs[ref.ID] }) {
+				if defaultVPCs != nil && !o.inDefaultVPC(one, defaultVPCs) {
 					continue
 				}
 				rules := cfg
@@ -758,7 +777,7 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 	return &now, true, nil
 }
 
-// defaultVPCsIn holds the driver ID of each default VPC in region.
+// defaultVPCsIn holds the driver ID and the VPC ID, such as vpc-0abc, of each default VPC in region.
 func defaultVPCsIn(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
 	found, unread, err := d.List(ctx, "AWS::EC2::VPC", []string{region}, true)
 	if err == nil && len(unread) > 0 {
@@ -770,7 +789,7 @@ func defaultVPCsIn(ctx context.Context, d *clouddriver.Client, region string) (m
 	out := map[string]bool{}
 	for _, v := range found {
 		if v.Property("IsDefault") == true {
-			out[v.ID] = true
+			out[v.ID], out[v.NativeID] = true, true
 		}
 	}
 	return out, nil

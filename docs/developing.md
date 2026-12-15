@@ -74,7 +74,7 @@ Find the case that fits the type:
 
 1. The driver lists and deletes it, its resources carry tags, and cloud-nuke needs nothing special for it. Write no code: it is already a generic type. With the driver set, `aws --list-resource-types` shows it, named as [Generic Types](#generic-types) describes.
 2. It needs a stable cloud-nuke name, its own config section, or a rule, such as skipping a default, naming from a tag or deleting another resource first. Wrap a cloud-nuke resource in `resources.DriverBacked(resource, driverType, options...)` in [`aws/resource_registry.go`](../aws/resource_registry.go), with the options in the table below. To move a type cloud-nuke already has, that line is the only change. A type new to cloud-nuke also needs its file in `aws/resources/`, which gives its name, batch size, config section, and the list and delete that run without a driver, and a field in `config.Config` in `config/config.go`, added to `allResourceTypes` too. Its place in the registry sets when it is deleted. When no option covers a rule, add one to `aws/resources/driver_backed.go`, with a test against the stand-in driver in `driver_backed_test.go`.
-3. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry and add its driver type to `nativeDriverTypes` so no generic type takes it too. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` and `network-interface` do for `default_only`.
+3. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry and add its driver type to `nativeDriverTypes` so no generic type takes it too. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only`.
 
 The options:
 
@@ -83,6 +83,7 @@ The options:
 | `AlsoList(types...)` | Lists the resources of more driver types as resources of this one. | `cloudwatch-alarm` |
 | `DefaultsBy(flag, path, skipNormally)` | When `flag` finds `default_only` set, keeps only resources whose property at `path` is true; with `skipNormally`, any other run leaves those out. | `vpc` |
 | `DefaultsByVPC(flag)` | When `flag` finds `default_only` set, keeps only resources that reference a default VPC. | `nat-gateway` |
+| `DefaultsByVPCProperty(flag, path)` | Does what `DefaultsByVPC` does, but reads the VPC from the property at `path`, for a type whose VPC the driver does not count as a reference. | `network-interface` |
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. | `secrets-manager` |
 | `IdentifyByProperty(paths...)` | Reports a resource by these properties joined by `:`. The delete still uses the driver's ID. | `ec2-keypairs` |
 | `NoName()` | Has `names_regex` match an empty name. | `ebs-snapshot` |
