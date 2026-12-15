@@ -32,6 +32,12 @@ func NewGeneric(t clouddriver.Type) GcpResource {
 func throughDriver(name string, batch int, configGetter func(config.Config) config.ResourceType, scope LocationScope, driverType string, o driverOptions) *GcpResourceAdapter[*clouddriver.Client] {
 	var known clouddriver.IDs
 	var filter GcpConfig
+	// depth is how deep each resource the list found lies along o.parentProp, by its name.
+	var depth map[string]int
+	nuke := known.Nuker(false, driverType)
+	if o.parentProp != "" {
+		nuke = inRounds(nuke, func(ident string) int { return depth[known.Listed(ident).Name] })
+	}
 	return NewGcpResourceWithLocationScope(&resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: name,
 		BatchSize:        batch,
@@ -54,7 +60,8 @@ func throughDriver(name string, batch int, configGetter func(config.Config) conf
 					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", driverType, sc.Scope, sc.Error)
 				}
 			}
-			var keep []*string
+			depth = o.depths(found)
+			var kept []clouddriver.Resource
 			for _, one := range found {
 				if !deletable(one) || !o.inLocation(filter, one) {
 					continue
@@ -74,13 +81,20 @@ func throughDriver(name string, batch int, configGetter func(config.Config) conf
 				if !cfg.ShouldInclude(config.ResourceValue{Name: &name, Time: at, Tags: one.Tags}) {
 					continue
 				}
+				kept = append(kept, one)
+			}
+			o.warnLeftBehind(found, kept)
+			// The deepest go first, so no batch holds a resource that one in a later batch names.
+			slices.SortStableFunc(kept, func(a, b clouddriver.Resource) int { return depth[b.Name] - depth[a.Name] })
+			keep := make([]*string, len(kept))
+			for i, one := range kept {
 				ident := o.identOf(one)
 				known.Put(ident, one)
-				keep = append(keep, &ident)
+				keep[i] = &ident
 			}
 			return keep, nil
 		},
-		Nuker: known.Nuker(false, driverType),
+		Nuker: nuke,
 	}, scope)
 }
 

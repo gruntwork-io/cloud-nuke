@@ -197,6 +197,53 @@ func TestPubSubTopicsAreDatedByTheirFirstSeenLabel(t *testing.T) {
 	require.Equal(t, []string{""}, clouddrivertest.Updated(t), "no stamp with --exclude-first-seen")
 }
 
+// A Cloud SQL instance is reported by its bare name and kept by --region on its region, as cloud-nuke's
+// own code does, and replicas are deleted before their primary: a round per depth along
+// masterInstanceName, which names the primary as project:name or name, the deepest first.
+func TestCloudSQLDeletesReplicasBeforeTheirPrimary(t *testing.T) {
+	const typ = "sqladmin.googleapis.com/Instance"
+	instance := func(name, region, master string, deletable bool) clouddriver.Resource {
+		return clouddriver.Resource{
+			NativeID: "projects/p/instances/" + name, Scope: "global", Name: name, Tags: map[string]string{}, Deletable: deletable,
+			Properties: json.RawMessage(`{"region":"` + region + `","masterInstanceName":"` + master + `"}`),
+		}
+	}
+	fixtures := func() []clouddriver.Resource {
+		return []clouddriver.Resource{
+			instance("primary", "us-central1", "", true),
+			instance("replica", "us-central1", "primary", true),
+			instance("cascade", "us-central1", "p:replica", true),
+			instance("other", "europe-west1", "", true),
+			instance("protected", "us-central1", "", false),
+		}
+	}
+	opts := []DriverBackedOption{IdentifyByName(), LocationFromProperty("region"), DeleteDeepestFirst("masterInstanceName")}
+	id := func(name string) string { return "//sqladmin.googleapis.com/projects/p/instances/" + name }
+
+	r := driverBackedOf(t, NewCloudSQLInstances(), typ, fixtures(), GcpConfig{}, opts...)
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"cascade", "replica", "primary", "other"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Len(t, results, 4)
+	require.Equal(t, [][]string{{id("cascade")}, {id("replica")}, {id("primary"), id("other")}}, clouddrivertest.DeleteCalls(t))
+
+	// A replica the run leaves out still counts, so the replica it holds goes first, and the run warns
+	// that the primary may fail to delete.
+	cfg := config.Config{GcpCloudSQLInstance: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^replica$")}}}}}
+	r = driverBackedOf(t, NewCloudSQLInstances(), typ, fixtures(), GcpConfig{Locations: []string{"us-central1"}}, opts...)
+	said := captureCloudSQLWarnings(t, func() {
+		ids, err = r.GetAndSetIdentifiers(context.Background(), cfg)
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"cascade", "primary"}, ids)
+	require.Contains(t, said, "primary may fail to delete: projects/p/instances/replica")
+	_, err = r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Equal(t, [][]string{{id("cascade")}, {id("primary")}}, clouddrivertest.DeleteCalls(t))
+}
+
 // A type with no location refuses --region through the driver as it does through cloud-nuke's own code.
 func TestADriverBackedGCPTypeWithNoLocationRefusesARegion(t *testing.T) {
 	r := driverBackedOf(t, NewPubSubTopics(), "pubsub.googleapis.com/Topic", nil, GcpConfig{Locations: []string{"us-central1"}})

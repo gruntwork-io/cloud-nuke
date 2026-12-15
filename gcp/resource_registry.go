@@ -22,16 +22,14 @@ func getRegisteredResources() []GcpResource {
 		resources.DriverBacked(resources.NewCloudFunctions(), "cloudfunctions.googleapis.com/Function", resources.NameFromRelativeName(), resources.TimeFromProperty("updateTime")),
 		resources.DriverBacked(resources.NewArtifactRegistryRepositories(), "artifactregistry.googleapis.com/Repository", resources.SkipNamed("gcr.io", "us.gcr.io", "eu.gcr.io", "asia.gcr.io")),
 		resources.DriverBacked(resources.NewPubSubTopics(), "pubsub.googleapis.com/Topic", resources.FirstSeenAge()),
-		resources.NewCloudSQLInstances(),
+		resources.DriverBacked(resources.NewCloudSQLInstances(), "sqladmin.googleapis.com/Instance", resources.IdentifyByName(), resources.LocationFromProperty("region"), resources.DeleteDeepestFirst("masterInstanceName")),
 		resources.DriverBacked(resources.NewCloudRunServices(), "run.googleapis.com/Service"),
 	}
 }
 
 // nativeDriverTypes are the GCP cloud driver's types that cloud-nuke's own code, not the driver, lists
 // and deletes for one of the types above, which no generic resource type takes as well.
-var nativeDriverTypes = map[string]bool{
-	"sqladmin.googleapis.com/Instance": true,
-}
+var nativeDriverTypes = map[string]bool{}
 
 // genericResources returns a generic resource type, initialized with cfg, for each generic driver
 // type of cfg's project. They come after the types above, since no order is known for them: a
