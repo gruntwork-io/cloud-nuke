@@ -17,7 +17,7 @@ func getRegisteredResources() []GcpResource {
 	return []GcpResource{
 		// A virtual machine holds the disks and the network interfaces a later
 		// resource type deletes, so it goes first.
-		resources.NewComputeInstances(),
+		resources.DriverBacked(resources.NewComputeInstances(), "compute.googleapis.com/Instance"),
 		resources.NewGCSBuckets(),
 		resources.NewCloudFunctions(),
 		resources.NewArtifactRegistryRepositories(),
@@ -32,7 +32,6 @@ func getRegisteredResources() []GcpResource {
 var nativeDriverTypes = map[string]bool{
 	"artifactregistry.googleapis.com/Repository": true,
 	"cloudfunctions.googleapis.com/Function":     true,
-	"compute.googleapis.com/Instance":            true,
 	"pubsub.googleapis.com/Topic":                true,
 	"sqladmin.googleapis.com/Instance":           true,
 	"storage.googleapis.com/Bucket":              true,

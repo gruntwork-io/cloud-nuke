@@ -74,6 +74,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A type whose Google API is off in the project lists nothing, even when the run names the type, where cloud-nuke's own code fails a type the run names.
 - A location the driver cannot read fails the type, where cloud-nuke's own code for Cloud Run services warns and lists the other regions.
 - A Cloud Run service already being deleted is left out.
+- A Compute Engine VM that a managed instance group owns is left out, where cloud-nuke's own code deletes it and the group makes it again.
 
 ### Adding or Moving a Type
 
