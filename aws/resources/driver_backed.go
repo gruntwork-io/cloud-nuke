@@ -59,6 +59,8 @@ type driverOptions struct {
 	// alsoVia names, for a type o.also lists, the properties by which one of its resources must name
 	// a resource being deleted to be deleted first; any reference counts for a type it leaves out.
 	alsoVia map[string][]string
+	// alsoAll are the driver types whose resources in the region all go before a delete.
+	alsoAll []string
 	// keep holds each rule a resource's properties must meet to be listed.
 	keep []func(clouddriver.Resource) bool
 	// namesFrom, when set, names a resource by the resources of another type that name it.
@@ -280,6 +282,14 @@ func AlsoDeleteNamedBy(driverType string, properties ...string) DriverBackedOpti
 	}
 }
 
+// AlsoDeleteAllOf has a delete first delete, through the driver, every resource of driverType in the
+// region, as cloud-nuke's own code removes every Macie member account before it disables Macie. It is
+// for a type whose resources do not reference the one being deleted, which AlsoDelete cannot find. A
+// failure there is logged, and the delete goes on.
+func AlsoDeleteAllOf(driverType string) DriverBackedOption {
+	return func(o *driverOptions) { o.alsoAll = append(o.alsoAll, driverType) }
+}
+
 // LiftProtections has the delete turn off the protections the driver can lift first, as cloud-nuke's
 // own code turns off an RDS cluster's deletion protection. A resource whose protection the driver
 // cannot lift is listed, and its delete fails.
@@ -387,7 +397,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			return r.GetAndSetResourceConfig(c)
 		}
 	}
-	covers := append(append([]string{driverType}, o.alsoList...), o.also...)
+	covers := slices.Concat([]string{driverType}, o.alsoList, o.also, o.alsoAll)
 	return &driverResource{covers: covers, AwsResourceAdapter: &AwsResourceAdapter[*clouddriver.Client]{Resource: &resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
@@ -588,15 +598,18 @@ func accountOf(ctx context.Context, cfg aws.Config) (string, error) {
 	return accounts[creds.AccessKeyID], nil
 }
 
-// nuker deletes what the run selected through the driver, after the resources of each type o.also
-// names that reference them.
+// nuker deletes what the run selected through the driver, after every resource of each type o.alsoAll
+// names, and the resources of each type o.also names that reference them.
 func (o driverOptions) nuker(known *clouddriver.IDs, driverType string) resource.NukerFunc[*clouddriver.Client] {
 	// The type's own resources go first, then those of each type AlsoList names, in its order.
 	nuke := known.Nuker(o.lift, append([]string{driverType}, o.alsoList...)...)
-	if len(o.also) == 0 {
+	if len(o.also) == 0 && len(o.alsoAll) == 0 {
 		return nuke
 	}
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
+		for _, typ := range o.alsoAll {
+			deleteAll(ctx, d, typ, scope.Region)
+		}
 		targets := map[string]bool{}
 		for _, ident := range identifiers {
 			targets[known.Listed(aws.ToString(ident)).ID] = true
@@ -688,17 +701,38 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			}
 			refs = append(refs, r)
 		}
-		// The driver refuses a delete of more than 100 IDs whole.
-		for batch := range slices.Chunk(refs, 100) {
-			results, err := d.Delete(ctx, batch, false)
-			if err != nil {
-				logging.Warnf("Could not delete the %s that reference the resources being deleted: %v", typ, err)
-				continue
-			}
-			for _, res := range results {
-				if res.Error != nil {
-					logging.Warnf("Could not delete %s, which references a resource being deleted: %v", res.ID, res.Error)
-				}
+		deleteFirst(ctx, d, typ, refs)
+	}
+}
+
+// deleteAll deletes every resource of typ in region, as Macie's member accounts go before Macie is
+// disabled. It logs what it cannot list or delete rather than fail, so the delete that needs them gone
+// fails with AWS's own reason.
+func deleteAll(ctx context.Context, d *clouddriver.Client, typ, region string) {
+	listed, unread, err := d.List(ctx, typ, []string{region}, false)
+	if err == nil && len(unread) > 0 {
+		err = unread[0].Error
+	}
+	if err != nil {
+		logging.Warnf("Could not list %s in %s to delete them before the resources being deleted: %v", typ, region, err)
+		return
+	}
+	deleteFirst(ctx, d, typ, listed)
+}
+
+// deleteFirst deletes found, resources of typ that go before the resources being deleted, and logs
+// what it cannot delete.
+func deleteFirst(ctx context.Context, d *clouddriver.Client, typ string, found []clouddriver.Resource) {
+	// The driver refuses a delete of more than 100 IDs whole.
+	for batch := range slices.Chunk(found, 100) {
+		results, err := d.Delete(ctx, batch, false)
+		if err != nil {
+			logging.Warnf("Could not delete the %s that go before the resources being deleted: %v", typ, err)
+			continue
+		}
+		for _, res := range results {
+			if res.Error != nil {
+				logging.Warnf("Could not delete %s, which goes before a resource being deleted: %v", res.ID, res.Error)
 			}
 		}
 	}

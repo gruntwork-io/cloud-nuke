@@ -103,6 +103,7 @@ The options:
 | `SkipWhen(path, values...)` | Leaves out a resource whose property at `path` is one of `values`. | `rds-cluster-snapshot` |
 | `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted. A failure there is logged and the delete goes on. | `ec2` |
 | `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`. | `security-group` |
+| `AlsoDeleteAllOf(type)` | First deletes, through the driver, every resource of `type` in the region, for a type whose resources do not reference the one being deleted. A failure there is logged and the delete goes on. | `macie-member` |
 | `LiftProtections()` | Has the delete first turn off the protections the driver can lift. | `dynamodb` |
 | `Global()` | Lists the type once, in the global scope, rather than in each region. | `route53-cidr-collection` |
 | `IdentifyByName()` | Reports a resource by its name. The delete still uses the driver's ID. | `cloudformation-stack` |

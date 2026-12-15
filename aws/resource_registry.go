@@ -151,7 +151,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewLambdaLayers(), "AWS::Lambda::LayerVersion", resources.NameFromProperty("LayerName")),
 		resources.DriverBacked(resources.NewLaunchConfigs(), "AWS::AutoScaling::LaunchConfiguration"),
 		resources.DriverBacked(resources.NewLaunchTemplates(), "AWS::EC2::LaunchTemplate", resources.IdentifyByName()),
-		resources.NewMacieMember(),
+		resources.DriverBacked(resources.NewMacieMember(), "AWS::Macie::Session", resources.IdentifyByProperty("Status"), resources.NoName(), resources.AlsoDeleteAllOf("AWS::Macie::Member")),
 		resources.DriverBacked(resources.NewMSKCluster(), "AWS::MSK::Cluster", resources.AlsoList("AWS::MSK::ServerlessCluster")),
 		resources.DriverBacked(resources.NewMQBroker(), "AWS::AmazonMQ::Broker"),
 		resources.DriverBacked(resources.NewNatGateways(), "AWS::EC2::NatGateway", resources.NameFromTag("Name"), resources.DefaultsByVPC(func(c config.Config) bool { return c.NATGateway.DefaultOnly })),
@@ -234,8 +234,6 @@ func regionalResources() []resources.AwsResource {
 var nativeDriverTypes = map[string]bool{
 	"AWS::EC2::PlacementGroup": true,
 	"AWS::Lambda::Layer":       true,
-	"AWS::Macie::Member":       true,
-	"AWS::Macie::Session":      true,
 }
 
 // genericResources returns a generic resource type for each generic driver type in the global

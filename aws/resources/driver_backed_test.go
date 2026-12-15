@@ -876,3 +876,29 @@ func TestAnInterfaceGoesAfterItsInstanceAndTheInstancesElasticIPs(t *testing.T) 
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{address, vm, web}, clouddrivertest.Deleted(t))
 }
+
+// AlsoDeleteAllOf deletes every resource of another type in the region first, as cloud-nuke's own code
+// removes every Macie member account before it disables Macie: a member does not name the session, so
+// AlsoDelete cannot find it. A member in another region stays. The session is reported by its status,
+// as cloud-nuke's own code reports it.
+func TestAlsoDeleteAllOfDeletesEveryMemberBeforeTheSession(t *testing.T) {
+	const session, member = "AWS::Macie::Session", "AWS::Macie::Member"
+	s := "aws/" + session + "/us-east-1/111122223333"
+	m := func(region, account string) string {
+		return "aws/" + member + "/" + region + "/arn:aws:macie2:" + region + ":111122223333:member/" + account
+	}
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: s, Type: session, Scope: "us-east-1", Tags: map[string]string{}, Deletable: true, Properties: json.RawMessage(`{"AwsAccountId":"111122223333","Status":"ENABLED"}`)},
+		{ID: m("us-east-1", "444455556666"), Type: member, Scope: "us-east-1", Deletable: true},
+		{ID: m("us-east-1", "777788889999"), Type: member, Scope: "us-east-1", Deletable: true},
+		{ID: m("us-west-2", "444455556666"), Type: member, Scope: "us-west-2", Deletable: true},
+	}, NewMacieMember(), session, IdentifyByProperty("Status"), NoName(), AlsoDeleteAllOf(member))
+	require.Equal(t, []string{session, member}, r.(interface{ DriverTypes() []string }).DriverTypes(), "no generic type takes the members")
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"ENABLED"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{m("us-east-1", "444455556666"), m("us-east-1", "777788889999"), s}, clouddrivertest.Deleted(t))
+}
