@@ -47,23 +47,24 @@ func throughDriver(name string, batch int, configGetter func(config.Config) conf
 				return nil, err
 			}
 			// A scope the location filter leaves out holds nothing the run would take, so only one it
-			// keeps fails the type.
+			// keeps fails the type. A location read from a property may be in any scope.
 			for _, sc := range unread {
-				if scopeMatchesLocationFilter(filter, sc.Scope) {
+				if o.locationProp != "" || scopeMatchesLocationFilter(filter, sc.Scope) {
 					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", driverType, sc.Scope, sc.Error)
 				}
 			}
 			var keep []*string
 			for _, one := range found {
-				if !deletable(one) || !scopeMatchesLocationFilter(filter, one.Scope) {
+				if !deletable(one) || !o.inLocation(filter, one) {
 					continue
 				}
 				name := o.nameOf(one)
 				if !cfg.ShouldInclude(config.ResourceValue{Name: &name, Time: o.timeOf(one), Tags: one.Tags}) {
 					continue
 				}
-				known.Put(one.NativeID, one)
-				keep = append(keep, &one.NativeID)
+				ident := o.identOf(one)
+				known.Put(ident, one)
+				keep = append(keep, &ident)
 			}
 			return keep, nil
 		},

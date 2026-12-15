@@ -69,13 +69,13 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A network interface or placement group the config leaves out by name or tag gets no first-seen tag, where cloud-nuke's own code stamps it, so a later run that takes it ages it from that run.
 - In the organization's delegated Security Hub administrator account, a hub's delete warns before it changes anything, where cloud-nuke's own code first tries to remove the hub's member accounts and AWS then refuses to disable Security Hub.
 
-`CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, and the config's filters match the short name, creation time and labels the driver reports, unless a [GCP option](#adding-or-moving-a-type) says otherwise. `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
+`CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
 - A type whose Google API is off in the project lists nothing, even when the run names the type, where cloud-nuke's own code fails a type the run names.
 - A location the driver cannot read fails the type, where cloud-nuke's own code for Cloud Run services warns and lists the other regions.
 - A Cloud Run service already being deleted is left out.
 - A Compute Engine VM that a managed instance group owns is left out, where cloud-nuke's own code deletes it and the group makes it again.
-- A Cloud Function's labels count, including `cloud-nuke-excluded`, where cloud-nuke's own code ignores them.
+- The labels of a Cloud Function or a Cloud Storage bucket count, including `cloud-nuke-excluded`, where cloud-nuke's own code ignores them.
 
 ### Adding or Moving a Type
 
@@ -139,6 +139,8 @@ A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_re
 |---|---|---|
 | `NameFromRelativeName()` | Has `names_regex` match the relative name, such as `projects/p/locations/l/functions/f`, rather than the short name. | `cloud-function` |
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. The list reads each resource once more. | `cloud-function` |
+| `IdentifyByName()` | Reports a resource by its short name. The delete still uses the driver's ID. | `gcs-bucket` |
+| `LocationFromProperty(path)` | Has `--region` match the location at `path`, in any case, rather than the driver's scope. A scope the driver cannot read then fails the type whatever `--region` names. The list reads each resource once more. | `gcs-bucket` |
 
 ### Generic Types
 

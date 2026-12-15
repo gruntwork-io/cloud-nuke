@@ -48,4 +48,6 @@ func TestAMovedGCPTypeListsAndDeletesThroughTheDriver(t *testing.T) {
 	assert.NotContains(t, nativeDriverTypes, "compute.googleapis.com/Instance")
 	assert.Equal(t, []string{"cloudfunctions.googleapis.com/Function"}, covers["cloud-function"])
 	assert.NotContains(t, nativeDriverTypes, "cloudfunctions.googleapis.com/Function")
+	assert.Equal(t, []string{"storage.googleapis.com/Bucket"}, covers["gcs-bucket"])
+	assert.NotContains(t, nativeDriverTypes, "storage.googleapis.com/Bucket")
 }

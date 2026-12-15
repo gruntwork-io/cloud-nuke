@@ -100,6 +100,40 @@ func TestCloudFunctionsMatchTheRelativeNameAndTheUpdateTime(t *testing.T) {
 	require.Equal(t, []string{"projects/p/locations/us-central1/functions/test-gen1"}, ids)
 }
 
+// A bucket is reported by its bare name and kept by --region on its location, in any case, as
+// cloud-nuke's own code does, though the driver puts every bucket in global. Its labels now count.
+func TestGCSBucketsAreReportedByNameAndKeptByTheirLocation(t *testing.T) {
+	const typ = "storage.googleapis.com/Bucket"
+	bucket := func(name, location string, labels map[string]string) clouddriver.Resource {
+		return clouddriver.Resource{NativeID: "b/" + name, Scope: "global", Name: name, Tags: labels, Deletable: true, Properties: json.RawMessage(`{"location":"` + location + `"}`)}
+	}
+	fixtures := func() []clouddriver.Resource {
+		return []clouddriver.Resource{
+			bucket("test-central", "US-CENTRAL1", map[string]string{}),
+			bucket("test-kept", "US-CENTRAL1", map[string]string{"cloud-nuke-excluded": "true"}),
+			bucket("test-us", "US", map[string]string{}),
+			bucket("test-europe", "EUROPE-WEST1", map[string]string{}),
+		}
+	}
+	opts := []DriverBackedOption{IdentifyByName(), LocationFromProperty("location")}
+	r := driverBackedOf(t, NewGCSBuckets(), typ, fixtures(), GcpConfig{Locations: []string{"us-central1"}}, opts...)
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"test-central"}, ids)
+
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{"//storage.googleapis.com/b/test-central"}, clouddrivertest.Deleted(t))
+
+	// Any bucket may be in global, so an unread global fails the type whatever --region names.
+	unread := append(fixtures(), clouddriver.Resource{NativeID: "b/unreadable", Scope: "global"})
+	r = driverBackedOf(t, NewGCSBuckets(), typ, unread, GcpConfig{Locations: []string{"us-central1"}}, opts...)
+	_, err = r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.ErrorContains(t, err, "could not read")
+}
+
 // A type with no location refuses --region through the driver as it does through cloud-nuke's own code.
 func TestADriverBackedGCPTypeWithNoLocationRefusesARegion(t *testing.T) {
 	r := driverBackedOf(t, NewPubSubTopics(), "pubsub.googleapis.com/Topic", nil, GcpConfig{Locations: []string{"us-central1"}})

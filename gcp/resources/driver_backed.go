@@ -14,11 +14,15 @@ type driverOptions struct {
 	relativeName bool
 	// timeProp is the property whose time dates a resource, when it holds one.
 	timeProp string
+	// byName reports a resource by its short name rather than its relative name.
+	byName bool
+	// locationProp is the property whose location --region matches, rather than the driver's scope.
+	locationProp string
 }
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option
 // reads, at one more read per resource.
-func (o driverOptions) includeProperties() bool { return o.timeProp != "" }
+func (o driverOptions) includeProperties() bool { return o.timeProp != "" || o.locationProp != "" }
 
 // nameOf is what the config's names_regex matches for one: the short name the driver reports, unless
 // an option says otherwise.
@@ -27,6 +31,24 @@ func (o driverOptions) nameOf(one clouddriver.Resource) string {
 		return one.NativeID
 	}
 	return one.Name
+}
+
+// identOf is what the report shows for one: its relative name, or its short name with IdentifyByName.
+func (o driverOptions) identOf(one clouddriver.Resource) string {
+	if o.byName {
+		return one.Name
+	}
+	return one.NativeID
+}
+
+// inLocation reports whether one survives the --region filter: by the location at o.locationProp in
+// any case when it is set, else by the driver's scope.
+func (o driverOptions) inLocation(filter GcpConfig, one clouddriver.Resource) bool {
+	if o.locationProp == "" {
+		return scopeMatchesLocationFilter(filter, one.Scope)
+	}
+	v, _ := one.Property(o.locationProp).(string)
+	return filter.MatchesLocationFilter(v)
 }
 
 // timeOf is what the config's time filters match for one: the time at o.timeProp when it holds one,
@@ -55,6 +77,20 @@ func NameFromRelativeName() DriverBackedOption {
 // more for its properties.
 func TimeFromProperty(path string) DriverBackedOption {
 	return func(o *driverOptions) { o.timeProp = path }
+}
+
+// IdentifyByName has the report show each resource by its short name, as cloud-nuke's own code shows
+// a Cloud Storage bucket. The delete still goes to the driver's ID.
+func IdentifyByName() DriverBackedOption {
+	return func(o *driverOptions) { o.byName = true }
+}
+
+// LocationFromProperty has --region match the location at path in each resource's properties, in any
+// case, rather than the driver's scope, as cloud-nuke's own code matches a bucket's location, such as
+// US-CENTRAL1, where the driver puts every bucket in global. A scope the driver could not read then
+// fails the type whatever --region names. The list reads each resource once more.
+func LocationFromProperty(path string) DriverBackedOption {
+	return func(o *driverOptions) { o.locationProp = path }
 }
 
 // DriverBacked returns r, or, when CLOUD_NUKE_DRIVER_GCP names a cloud driver, a resource of r's
