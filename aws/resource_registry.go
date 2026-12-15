@@ -175,7 +175,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewSageMakerEndpointConfig(), "AWS::SageMaker::EndpointConfig", resources.IdentifyByName()),
 		resources.DriverBacked(resources.NewSecretsManagerSecrets(), "AWS::SecretsManager::Secret", resources.TimeFromProperty("LastAccessedDate")),
 		resources.DriverBacked(resources.NewSSMParameter(), "AWS::SSM::Parameter", resources.TimeFromProperty("LastModifiedDate")),
-		resources.NewSecurityHub(),
+		resources.DriverBacked(resources.NewSecurityHub(), "AWS::SecurityHub::Hub", resources.NoName()),
 		resources.DriverBacked(resources.NewSesConfigurationSet(), "AWS::SES::ConfigurationSet"),
 		resources.DriverBacked(resources.NewSesEmailTemplates(), "AWS::SES::Template"),
 		resources.DriverBacked(resources.NewSesIdentities(), "AWS::SES::EmailIdentity"),
@@ -236,7 +236,6 @@ var nativeDriverTypes = map[string]bool{
 	"AWS::Lambda::Layer":       true,
 	"AWS::Macie::Member":       true,
 	"AWS::Macie::Session":      true,
-	"AWS::SecurityHub::Hub":    true,
 }
 
 // genericResources returns a generic resource type for each generic driver type in the global
