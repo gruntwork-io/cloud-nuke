@@ -66,7 +66,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 - An AMI is deregistered together with the snapshots only it uses, in one call, where cloud-nuke's own code deletes each snapshot afterwards and logs the ones another AMI still uses.
 - A KMS key is scheduled for deletion with its own pending window, 30 days by default, where cloud-nuke's own code asks for 7.
 - A multi-Region replica KMS key belongs to the generic type `kms-replica-key`, which matches it by its key ID rather than its aliases, where cloud-nuke's own code lists it as a `kms-customer-key`.
-- A network interface the config leaves out by name or tag gets no first-seen tag, where cloud-nuke's own code stamps it, so a later run that takes it ages it from that run.
+- A network interface or placement group the config leaves out by name or tag gets no first-seen tag, where cloud-nuke's own code stamps it, so a later run that takes it ages it from that run.
 - In the organization's delegated Security Hub administrator account, a hub's delete warns before it changes anything, where cloud-nuke's own code first tries to remove the hub's member accounts and AWS then refuses to disable Security Hub.
 
 ### Adding or Moving a Type

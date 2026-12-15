@@ -114,4 +114,6 @@ func TestAMovedTypeListsAndDeletesThroughTheDriver(t *testing.T) {
 	assert.Equal(t, []string{"AWS::Macie::Session", "AWS::Macie::Member"}, covers["macie-member"])
 	assert.NotContains(t, nativeDriverTypes, "AWS::Macie::Session")
 	assert.NotContains(t, nativeDriverTypes, "AWS::Macie::Member")
+	assert.Equal(t, []string{"AWS::EC2::PlacementGroup"}, covers["ec2-placement-groups"])
+	assert.NotContains(t, nativeDriverTypes, "AWS::EC2::PlacementGroup")
 }

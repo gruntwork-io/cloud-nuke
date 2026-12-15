@@ -122,7 +122,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDelete("AWS::EC2::EIP")),
 		resources.DriverBacked(resources.NewEC2DedicatedHosts(), "AWS::EC2::Host", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "under-assessment", "permanent-failure"), resources.SkipWhenSet("Instances")),
 		resources.DriverBacked(resources.NewEC2KeyPairs(), "AWS::EC2::KeyPair", resources.IdentifyByProperty("KeyPairId")),
-		resources.NewEC2PlacementGroups(),
+		resources.DriverBacked(resources.NewEC2PlacementGroups(), "AWS::EC2::PlacementGroup", resources.FirstSeenAge()),
 		resources.DriverBacked(resources.NewTransitGateways(), "AWS::EC2::TransitGateway", resources.NameFromTag("Name")),
 		resources.DriverBacked(resources.NewTransitGatewaysRouteTables(), "AWS::EC2::TransitGatewayRouteTable", resources.NoName(), resources.SkipUndeletable()),
 		// Note: nuking transitgateway vpc attachement before nuking the vpc since vpc could be associated with it.
@@ -232,8 +232,7 @@ func regionalResources() []resources.AwsResource {
 // nativeDriverTypes are the driver types that cloud-nuke's own code, not the driver, lists and
 // deletes for one of the types above, which no generic resource type takes as well.
 var nativeDriverTypes = map[string]bool{
-	"AWS::EC2::PlacementGroup": true,
-	"AWS::Lambda::Layer":       true,
+	"AWS::Lambda::Layer": true,
 }
 
 // genericResources returns a generic resource type for each generic driver type in the global
