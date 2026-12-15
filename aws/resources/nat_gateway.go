@@ -115,6 +115,8 @@ func deleteNatGateway(ctx context.Context, client NatGatewaysAPI, id *string) er
 // NAT Gateway deletion is asynchronous — the API returns immediately but the gateway
 // transitions through "deleting" before reaching "deleted". Downstream resources like
 // subnets and VPCs will fail with DependencyViolation if we don't wait.
+// The IDs go in a filter because AWS fails the whole call when NatGatewayIds
+// names a gateway it no longer knows, while a filter just leaves it out.
 func waitForNatGatewaysDeleted(ctx context.Context, client NatGatewaysAPI, ids []string) error {
 	return util.PollUntil(ctx,
 		"NAT Gateways deletion",
@@ -122,8 +124,11 @@ func waitForNatGatewaysDeleted(ctx context.Context, client NatGatewaysAPI, ids [
 		10*time.Second, 5*time.Minute,
 		func(ctx context.Context) (bool, error) {
 			resp, err := client.DescribeNatGateways(ctx, &ec2.DescribeNatGatewaysInput{
-				NatGatewayIds: ids,
 				Filter: []types.Filter{
+					{
+						Name:   aws.String("nat-gateway-id"),
+						Values: ids,
+					},
 					{
 						Name: aws.String("state"),
 						Values: []string{
