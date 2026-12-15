@@ -19,7 +19,7 @@ func getRegisteredResources() []GcpResource {
 		// resource type deletes, so it goes first.
 		resources.DriverBacked(resources.NewComputeInstances(), "compute.googleapis.com/Instance"),
 		resources.NewGCSBuckets(),
-		resources.NewCloudFunctions(),
+		resources.DriverBacked(resources.NewCloudFunctions(), "cloudfunctions.googleapis.com/Function", resources.NameFromRelativeName(), resources.TimeFromProperty("updateTime")),
 		resources.NewArtifactRegistryRepositories(),
 		resources.NewPubSubTopics(),
 		resources.NewCloudSQLInstances(),
@@ -31,7 +31,6 @@ func getRegisteredResources() []GcpResource {
 // and deletes for one of the types above, which no generic resource type takes as well.
 var nativeDriverTypes = map[string]bool{
 	"artifactregistry.googleapis.com/Repository": true,
-	"cloudfunctions.googleapis.com/Function":     true,
 	"pubsub.googleapis.com/Topic":                true,
 	"sqladmin.googleapis.com/Instance":           true,
 	"storage.googleapis.com/Bucket":              true,

@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -71,6 +72,32 @@ func TestADriverBackedGCPTypeIsTheSameTypeToAUser(t *testing.T) {
 	require.Len(t, results, 1)
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{"//run.googleapis.com/projects/p/locations/us-central1/services/test-api"}, clouddrivertest.Deleted(t))
+}
+
+// A Cloud Function is matched by its relative name and dated by its updateTime, as cloud-nuke's own
+// code does, so a first-generation one, which has no createTime, still has an age.
+func TestCloudFunctionsMatchTheRelativeNameAndTheUpdateTime(t *testing.T) {
+	old, recent := time.Now().Add(-48*time.Hour), time.Now()
+	function := func(name string, created *time.Time, updated time.Time) clouddriver.Resource {
+		return clouddriver.Resource{
+			NativeID: "projects/p/locations/us-central1/functions/" + name, Scope: "us-central1", Name: name, CreatedAt: created, Tags: map[string]string{}, Deletable: true,
+			Properties: json.RawMessage(`{"updateTime":"` + updated.UTC().Format(time.RFC3339Nano) + `"}`),
+		}
+	}
+	r := driverBackedOf(t, NewCloudFunctions(), "cloudfunctions.googleapis.com/Function", []clouddriver.Resource{
+		function("test-gen1", nil, old),
+		function("test-updated", &old, recent),
+		function("other", &old, old),
+	}, GcpConfig{}, NameFromRelativeName(), TimeFromProperty("updateTime"))
+
+	cutoff := time.Now().Add(-24 * time.Hour)
+	cfg := config.Config{CloudFunction: config.ResourceType{
+		IncludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^projects/p/locations/us-central1/functions/test-")}}},
+		ExcludeRule: config.FilterRule{TimeAfter: &cutoff},
+	}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"projects/p/locations/us-central1/functions/test-gen1"}, ids)
 }
 
 // A type with no location refuses --region through the driver as it does through cloud-nuke's own code.
