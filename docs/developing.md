@@ -61,6 +61,9 @@ A delete the driver says something still depends on warns, a throttled one pause
 - An Amazon Managed Service for Prometheus workspace is listed whatever its status, where cloud-nuke's own code lists only active ones.
 - A Route 53 hosted zone is reported by its zone ID, such as `Z0123456789`, where cloud-nuke's own code reports `/hostedzone/Z0123456789|example.com.`.
 - A Route 53 traffic policy is deleted with all its versions in one run, where cloud-nuke's own code deletes its latest version each run.
+- A Lambda layer version is reported by its ARN and aged by its own creation time, where cloud-nuke's own code reports `name:version` and ages every version by its layer's newest.
+- AWS Support's service-linked role, which AWS lets no one delete, is left out, where cloud-nuke's own code lists it and its delete fails.
+- An AMI is deregistered together with the snapshots only it uses, in one call, where cloud-nuke's own code deletes each snapshot afterwards and logs the ones another AMI still uses.
 
 ### Adding or Moving a Type
 
