@@ -134,6 +134,25 @@ func TestGCSBucketsAreReportedByNameAndKeptByTheirLocation(t *testing.T) {
 	require.ErrorContains(t, err, "could not read")
 }
 
+// The Artifact Registry repositories gcr.io serves images from are left out, as cloud-nuke's own code
+// leaves them out, in every location, multi-regions included.
+func TestArtifactRegistryLeavesOutTheGCRRepositories(t *testing.T) {
+	repository := func(location, name string) clouddriver.Resource {
+		return clouddriver.Resource{NativeID: "projects/p/locations/" + location + "/repositories/" + name, Scope: location, Name: name, Tags: map[string]string{}, Deletable: true}
+	}
+	r := driverBackedOf(t, NewArtifactRegistryRepositories(), "artifactregistry.googleapis.com/Repository", []clouddriver.Resource{
+		repository("us", "gcr.io"),
+		repository("us", "us.gcr.io"),
+		repository("europe", "eu.gcr.io"),
+		repository("asia", "asia.gcr.io"),
+		repository("us", "images"),
+		repository("us-central1", "gcr.io-copy"),
+	}, GcpConfig{}, SkipNamed("gcr.io", "us.gcr.io", "eu.gcr.io", "asia.gcr.io"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"projects/p/locations/us/repositories/images", "projects/p/locations/us-central1/repositories/gcr.io-copy"}, ids)
+}
+
 // A type with no location refuses --region through the driver as it does through cloud-nuke's own code.
 func TestADriverBackedGCPTypeWithNoLocationRefusesARegion(t *testing.T) {
 	r := driverBackedOf(t, NewPubSubTopics(), "pubsub.googleapis.com/Topic", nil, GcpConfig{Locations: []string{"us-central1"}})

@@ -72,7 +72,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 `CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
 - A type whose Google API is off in the project lists nothing, even when the run names the type, where cloud-nuke's own code fails a type the run names.
-- A location the driver cannot read fails the type, where cloud-nuke's own code for Cloud Run services warns and lists the other regions.
+- A location the driver cannot read fails the type, where cloud-nuke's own code for Cloud Run services and Artifact Registry repositories warns and lists the other locations, and fails only when it can read none.
 - A Cloud Run service already being deleted is left out.
 - A Compute Engine VM that a managed instance group owns is left out, where cloud-nuke's own code deletes it and the group makes it again.
 - The labels of a Cloud Function or a Cloud Storage bucket count, including `cloud-nuke-excluded`, where cloud-nuke's own code ignores them.
@@ -141,6 +141,7 @@ A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_re
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. The list reads each resource once more. | `cloud-function` |
 | `IdentifyByName()` | Reports a resource by its short name. The delete still uses the driver's ID. | `gcs-bucket` |
 | `LocationFromProperty(path)` | Has `--region` match the location at `path`, in any case, rather than the driver's scope. A scope the driver cannot read then fails the type whatever `--region` names. The list reads each resource once more. | `gcs-bucket` |
+| `SkipNamed(names...)` | Leaves out a resource whose short name is one of `names`. | `artifact-registry` |
 
 ### Generic Types
 

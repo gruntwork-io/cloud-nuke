@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
@@ -56,6 +57,10 @@ func throughDriver(name string, batch int, configGetter func(config.Config) conf
 			var keep []*string
 			for _, one := range found {
 				if !deletable(one) || !o.inLocation(filter, one) {
+					continue
+				}
+				if slices.Contains(o.skipNamed, one.Name) {
+					logging.Debugf("Skipping %s: its name is one the type leaves out", one.NativeID)
 					continue
 				}
 				name := o.nameOf(one)

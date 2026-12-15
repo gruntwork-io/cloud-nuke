@@ -18,6 +18,8 @@ type driverOptions struct {
 	byName bool
 	// locationProp is the property whose location --region matches, rather than the driver's scope.
 	locationProp string
+	// skipNamed are the short names of the resources the type leaves out.
+	skipNamed []string
 }
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option
@@ -91,6 +93,12 @@ func IdentifyByName() DriverBackedOption {
 // fails the type whatever --region names. The list reads each resource once more.
 func LocationFromProperty(path string) DriverBackedOption {
 	return func(o *driverOptions) { o.locationProp = path }
+}
+
+// SkipNamed leaves out each resource whose short name is one of names, as cloud-nuke's own code leaves
+// out the Artifact Registry repositories gcr.io serves images from.
+func SkipNamed(names ...string) DriverBackedOption {
+	return func(o *driverOptions) { o.skipNamed = append(o.skipNamed, names...) }
 }
 
 // DriverBacked returns r, or, when CLOUD_NUKE_DRIVER_GCP names a cloud driver, a resource of r's
