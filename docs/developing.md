@@ -64,6 +64,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A Lambda layer version is reported by its ARN and aged by its own creation time, where cloud-nuke's own code reports `name:version` and ages every version by its layer's newest.
 - AWS Support's service-linked role, which AWS lets no one delete, is left out, where cloud-nuke's own code lists it and its delete fails.
 - An AMI is deregistered together with the snapshots only it uses, in one call, where cloud-nuke's own code deletes each snapshot afterwards and logs the ones another AMI still uses.
+- A KMS key is scheduled for deletion with its own pending window, 30 days by default, where cloud-nuke's own code asks for 7.
+- A multi-Region replica KMS key belongs to the generic type `kms-replica-key`, which matches it by its key ID rather than its aliases, where cloud-nuke's own code lists it as a `kms-customer-key`.
 
 ### Adding or Moving a Type
 
@@ -103,6 +105,7 @@ The options:
 | `IdentifyByName()` | Reports a resource by its name. The delete still uses the driver's ID. | `cloudformation-stack` |
 | `NameFromTag(key)` | Has `names_regex` match the tag `key`. | `egress-only-internet-gateway` |
 | `SkipUndeletable()` | Leaves out a resource the driver says AWS refuses to delete, unless `LiftProtections` can lift what blocks it. Without it, such a resource is listed and its delete fails. | `rds-parameter-group` |
+| `NamesFromReferencing(type, property, prefix, unnamed)` | Has `names_regex` match the names of the resources of `type` that name this one in `property`, each with and without `prefix`: every name must pass the exclude rules, and one the include rules. A resource none names is left out, unless `unnamed` finds its config flag set; the name rules then pass it. | `kms-customer-key` |
 
 To prove a move, in a sandbox account:
 

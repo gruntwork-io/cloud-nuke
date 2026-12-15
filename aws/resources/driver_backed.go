@@ -59,6 +59,14 @@ type driverOptions struct {
 	alsoVia map[string][]string
 	// keep holds each rule a resource's properties must meet to be listed.
 	keep []func(clouddriver.Resource) bool
+	// namesFrom, when set, names a resource by the resources of another type that name it.
+	namesFrom *namesFrom
+}
+
+// namesFrom is what NamesFromReferencing names a resource by.
+type namesFrom struct {
+	driverType, property, prefix string
+	unnamed                      func(config.Config) bool
 }
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option reads.
@@ -279,6 +287,64 @@ func NameFromTag(key string) DriverBackedOption {
 // fails, as a termination-protected stack's does through cloud-nuke's own code.
 func SkipUndeletable() DriverBackedOption { return func(o *driverOptions) { o.skipLocked = true } }
 
+// NamesFromReferencing has the config's names_regex match the names of the resources of driverType
+// in the same region that name a resource by property, each with and without prefix, as cloud-nuke's
+// own code matches a KMS key by its aliases: every name must pass the exclude rules, and one the
+// include rules. A resource no such resource names is left out, unless unnamed finds its flag set in
+// the run's config, as include_unaliased_keys is for a key; the name rules then pass it.
+func NamesFromReferencing(driverType, property, prefix string, unnamed func(config.Config) bool) DriverBackedOption {
+	return func(o *driverOptions) { o.namesFrom = &namesFrom{driverType, property, prefix, unnamed} }
+}
+
+// passesNames applies cfg's name rules to names, each with and without prefix: every one must pass
+// the exclude rules, and, when there are include rules, one must pass them.
+func passesNames(cfg config.ResourceType, names []string, prefix string) bool {
+	var all []string
+	for _, n := range names {
+		all = append(all, n)
+		if bare, ok := strings.CutPrefix(n, prefix); ok && prefix != "" {
+			all = append(all, bare)
+		}
+	}
+	for _, n := range all {
+		if !config.ShouldInclude(&n, nil, cfg.ExcludeRule.NamesRegExp) {
+			return false
+		}
+	}
+	return len(cfg.IncludeRule.NamesRegExp) == 0 || slices.ContainsFunc(all, func(n string) bool {
+		return config.ShouldInclude(&n, cfg.IncludeRule.NamesRegExp, nil)
+	})
+}
+
+// referrerNames holds, by driver ID, the names of the resources of o.namesFrom's type in region that
+// name each resource by its property, or nil when o takes no names from another type.
+func (o driverOptions) referrerNames(ctx context.Context, d *clouddriver.Client, region string) (map[string][]string, error) {
+	n := o.namesFrom
+	if n == nil {
+		return nil, nil
+	}
+	found, unread, err := d.List(ctx, n.driverType, []string{region}, false)
+	if err == nil && len(unread) > 0 {
+		err = unread[0].Error
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it names: %w", n.driverType, region, err)
+	}
+	out := map[string][]string{}
+	for _, r := range found {
+		// A name the run cannot read may be one an exclude rule protects, so the type fails instead.
+		if r.ReadError != nil {
+			return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it names: %w", n.driverType, r.NativeID, r.ReadError)
+		}
+		for _, ref := range r.References {
+			if ref.Property == n.property {
+				out[ref.ID] = append(out[ref.ID], cmp.Or(r.Name, r.NativeID))
+			}
+		}
+	}
+	return out, nil
+}
+
 // DriverBacked returns r, or, when CLOUD_NUKE_DRIVER_AWS names a cloud driver, a resource of r's
 // name, batch size and config section that lists and deletes driverType through the driver. The
 // report shows the identifiers cloud-nuke's own code shows, and the config's filters still decide
@@ -293,11 +359,12 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		opt(&o)
 	}
 	var known clouddriver.IDs
-	defaultOnly := false
+	defaultOnly, unnamed := false, false
 	configGetter := r.GetAndSetResourceConfig
-	if o.defaultOnly != nil {
+	if o.defaultOnly != nil || o.namesFrom != nil && o.namesFrom.unnamed != nil {
 		configGetter = func(c config.Config) config.ResourceType {
-			defaultOnly = o.defaultOnly(c)
+			defaultOnly = o.defaultOnly != nil && o.defaultOnly(c)
+			unnamed = o.namesFrom != nil && o.namesFrom.unnamed != nil && o.namesFrom.unnamed(c)
 			return r.GetAndSetResourceConfig(c)
 		}
 	}
@@ -337,6 +404,10 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				return nil, err
 			}
 			named, err := o.named(ctx, d, scope.Region)
+			if err != nil {
+				return nil, err
+			}
+			names, err := o.referrerNames(ctx, d, scope.Region)
 			if err != nil {
 				return nil, err
 			}
@@ -384,6 +455,19 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				if defaultVPCs != nil && !slices.ContainsFunc(one.References, func(ref clouddriver.Reference) bool { return defaultVPCs[ref.ID] }) {
 					continue
 				}
+				rules := cfg
+				if o.namesFrom != nil {
+					own := names[one.ID]
+					if len(own) == 0 && !unnamed {
+						logging.Debugf("Skipping %s: no %s names it", ident, o.namesFrom.driverType)
+						continue
+					}
+					if len(own) > 0 && !passesNames(cfg, own, o.namesFrom.prefix) {
+						continue
+					}
+					// Its names are judged, so the other rules run on its time and tags alone.
+					rules.IncludeRule.NamesRegExp, rules.ExcludeRule.NamesRegExp = nil, nil
+				}
 				switch {
 				case o.byName:
 					ident = one.Name
@@ -399,7 +483,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				if at == nil && o.firstSeen {
 					// A resource the config leaves out by name or tag is never changed by the run, as on
 					// cloud-nuke's own code.
-					if !passesNameAndTagRules(cfg, aws.String(o.name(one)), one.Tags) {
+					if !passesNameAndTagRules(rules, aws.String(o.name(one)), one.Tags) {
 						continue
 					}
 					var stamped bool
@@ -415,7 +499,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 						continue
 					}
 				}
-				if !cfg.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: at, Tags: one.Tags}) {
+				if !rules.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: at, Tags: one.Tags}) {
 					continue
 				}
 				known.Put(ident, one)

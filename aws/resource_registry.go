@@ -146,7 +146,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewGuardDuty(), "AWS::GuardDuty::Detector", resources.NoName()),
 		resources.DriverBacked(resources.NewKinesisFirehose(), "AWS::KinesisFirehose::DeliveryStream"),
 		resources.DriverBacked(resources.NewKinesisStreams(), "AWS::Kinesis::Stream"),
-		resources.NewKmsCustomerKeys(),
+		resources.DriverBacked(resources.NewKmsCustomerKeys(), "AWS::KMS::Key", resources.NamesFromReferencing("AWS::KMS::Alias", "TargetKeyId", "alias/", func(c config.Config) bool { return c.KMSCustomerKeys.IncludeUnaliasedKeys }), resources.SkipUndeletable()),
 		resources.DriverBacked(resources.NewLambdaFunctions(), "AWS::Lambda::Function", resources.TimeFromProperty("LastModified")),
 		resources.DriverBacked(resources.NewLambdaLayers(), "AWS::Lambda::LayerVersion", resources.NameFromProperty("LayerName")),
 		resources.DriverBacked(resources.NewLaunchConfigs(), "AWS::AutoScaling::LaunchConfiguration"),
@@ -234,7 +234,6 @@ func regionalResources() []resources.AwsResource {
 var nativeDriverTypes = map[string]bool{
 	"AWS::EC2::NetworkInterface": true,
 	"AWS::EC2::PlacementGroup":   true,
-	"AWS::KMS::Key":              true,
 	"AWS::Lambda::Layer":         true,
 	"AWS::Macie::Member":         true,
 	"AWS::Macie::Session":        true,

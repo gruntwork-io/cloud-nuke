@@ -82,8 +82,8 @@ func TestGenericTypesAreTheDriverTypesNoOwnTypeCovers(t *testing.T) {
 		"AWS::EC2::VPC",
 		"AWS::ElastiCache::CacheCluster",
 		"AWS::EC2::VPCGatewayAttachment",
-		"AWS::KMS::Key",
 		"AWS::Rds::ParameterGroup",
+		"AWS::SecurityHub::Hub",
 		"AWS::Route53::HealthCheck",
 	} {
 		types = append(types, clouddriver.Type{Type: typ, Methods: both, ScopeKinds: []string{"region"}, Taggable: true})
@@ -93,4 +93,18 @@ func TestGenericTypesAreTheDriverTypesNoOwnTypeCovers(t *testing.T) {
 		got = append(got, typ.Type)
 	}
 	assert.Equal(t, []string{"AWS::EC2::ClientVpnEndpoint", "AWS::Route53::HealthCheck"}, got)
+}
+
+// With a driver, a type moved to it lists and deletes its driver types through it, so no generic type
+// takes them though nativeDriverTypes no longer names them.
+func TestAMovedTypeListsAndDeletesThroughTheDriver(t *testing.T) {
+	t.Setenv(clouddriver.EnvVar("aws"), "/bin/true")
+	covers := map[string][]string{}
+	for _, r := range regionalResources() {
+		if d, ok := r.(interface{ DriverTypes() []string }); ok {
+			covers[r.ResourceName()] = d.DriverTypes()
+		}
+	}
+	assert.Equal(t, []string{"AWS::KMS::Key"}, covers["kms-customer-key"])
+	assert.NotContains(t, nativeDriverTypes, "AWS::KMS::Key")
 }

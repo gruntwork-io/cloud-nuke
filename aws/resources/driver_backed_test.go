@@ -781,3 +781,52 @@ func TestAnInitThatSucceedsClearsAnEarlierFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"app"}, ids)
 }
+
+// NamesFromReferencing names a KMS key by its aliases, each with and without alias/, as cloud-nuke's
+// own code does: an exclude that matches any alias keeps the key, an include needs one alias to
+// match, and a key with no alias is left out unless include_unaliased_keys is set, when the name
+// rules pass it.
+func TestNamesFromReferencingNamesAKeyByItsAliases(t *testing.T) {
+	const key, alias = "AWS::KMS::Key", "AWS::KMS::Alias"
+	k := func(id string) string { return "aws/" + key + "/us-east-1/" + id }
+	aliasOf := func(name, id, property string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + alias + "/us-east-1/" + name, Type: alias, Scope: "us-east-1", Name: name, Deletable: true, References: []clouddriver.Reference{{ID: k(id), Property: property}}}
+	}
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: k("k-app"), Type: key, Scope: "us-east-1", Tags: map[string]string{}, Deletable: true},
+		{ID: k("k-prod"), Type: key, Scope: "us-east-1", Tags: map[string]string{}, Deletable: true},
+		{ID: k("k-none"), Type: key, Scope: "us-east-1", Tags: map[string]string{}, Deletable: true},
+		{ID: k("k-aws"), Type: key, Scope: "us-east-1", Tags: map[string]string{}, NotDeletableReason: "it is an AWS managed key"},
+		aliasOf("alias/app-1", "k-app", "TargetKeyId"),
+		aliasOf("alias/app-2", "k-prod", "TargetKeyId"),
+		aliasOf("alias/prod", "k-prod", "TargetKeyId"),
+		aliasOf("alias/aws/ebs", "k-aws", "TargetKeyId"),
+		// An alias that names the key by another property is not its name.
+		aliasOf("alias/elsewhere", "k-none", "Other"),
+	}, NewKmsCustomerKeys(), key, NamesFromReferencing(alias, "TargetKeyId", "alias/", func(c config.Config) bool { return c.KMSCustomerKeys.IncludeUnaliasedKeys }), SkipUndeletable())
+	run := func(c config.KMSCustomerKeyResourceType) []string {
+		t.Helper()
+		ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{KMSCustomerKeys: c})
+		require.NoError(t, err)
+		return ids
+	}
+	require.Equal(t, []string{"k-app", "k-prod"}, run(config.KMSCustomerKeyResourceType{}), "a key with no alias is left out")
+	require.Equal(t, []string{"k-app", "k-prod"}, run(config.KMSCustomerKeyResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching(`^app-`)}}}),
+		"an include matches an alias without alias/, and one alias is enough")
+	require.Equal(t, []string{"k-app"}, run(config.KMSCustomerKeyResourceType{ResourceType: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: matching(`^alias/prod$`)}}}),
+		"an exclude that matches one alias keeps the key")
+	require.Equal(t, []string{"k-app", "k-none"}, run(config.KMSCustomerKeyResourceType{IncludeUnaliasedKeys: true, ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching(`^app-1$`)}}}),
+		"a key with no alias passes the name rules when the config includes such keys")
+}
+
+// An alias the driver could not read may be one an exclude rule protects, so the type fails in the
+// region rather than judge its key without it.
+func TestNamesFromReferencingFailsOnAnUnreadableName(t *testing.T) {
+	const key, alias = "AWS::KMS::Key", "AWS::KMS::Alias"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + key + "/us-east-1/k-1", Type: key, Scope: "us-east-1", Tags: map[string]string{}, Deletable: true},
+		{ID: "aws/" + alias + "/us-east-1/alias/locked", Type: alias, Scope: "us-east-1", ReadError: &clouddriver.Error{Kind: "accessDenied", Message: "denied"}},
+	}, NewKmsCustomerKeys(), key, NamesFromReferencing(alias, "TargetKeyId", "alias/", nil))
+	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.ErrorContains(t, err, "could not read")
+}
