@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ type mockEC2SubnetClient struct {
 	DescribeOutput  ec2.DescribeSubnetsOutput
 	DeleteOutput    ec2.DeleteSubnetOutput
 	CreateTagsCalls []ec2.CreateTagsInput
+	CreateTagsErr   map[string]error
 }
 
 func (m *mockEC2SubnetClient) DescribeSubnets(ctx context.Context, params *ec2.DescribeSubnetsInput, optFns ...func(*ec2.Options)) (*ec2.DescribeSubnetsOutput, error) {
@@ -31,6 +33,9 @@ func (m *mockEC2SubnetClient) DeleteSubnet(ctx context.Context, params *ec2.Dele
 
 func (m *mockEC2SubnetClient) CreateTags(ctx context.Context, params *ec2.CreateTagsInput, optFns ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
 	m.CreateTagsCalls = append(m.CreateTagsCalls, *params)
+	if err := m.CreateTagsErr[params.Resources[0]]; err != nil {
+		return nil, err
+	}
 	return &ec2.CreateTagsOutput{}, nil
 }
 
@@ -154,6 +159,38 @@ func TestListEC2Subnets_StampsFirstSeenTag(t *testing.T) {
 	require.Len(t, mock.CreateTagsCalls, 1)
 	require.Equal(t, []string{"subnet-untagged"}, mock.CreateTagsCalls[0].Resources)
 	require.Equal(t, util.FirstSeenTagKey, aws.ToString(mock.CreateTagsCalls[0].Tags[0].Key))
+}
+
+func TestListEC2Subnets_SkipsSubnetDeletedDuringScan(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	mock := &mockEC2SubnetClient{
+		DescribeOutput: ec2.DescribeSubnetsOutput{
+			Subnets: []types.Subnet{
+				{SubnetId: aws.String("subnet-gone")},
+				{
+					SubnetId: aws.String("subnet-old"),
+					Tags: []types.Tag{
+						{Key: aws.String(util.FirstSeenTagKey), Value: aws.String(util.FormatTimestamp(now.Add(-24 * time.Hour)))},
+					},
+				},
+			},
+		},
+		CreateTagsErr: map[string]error{
+			"subnet-gone": errors.New("InvalidSubnetID.NotFound: The subnet ID 'subnet-gone' does not exist"),
+		},
+	}
+
+	excludeAfter := now.Add(-12 * time.Hour)
+	cfg := config.ResourceType{
+		ExcludeRule: config.FilterRule{TimeAfter: &excludeAfter},
+	}
+
+	// A subnet deleted mid-scan must not drop the others.
+	ids, err := listEC2Subnets(subnetTestContext(), mock, resource.Scope{}, cfg, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"subnet-old"}, aws.ToStringSlice(ids))
 }
 
 func TestListEC2Subnets_ExcludeFirstSeenTag(t *testing.T) {

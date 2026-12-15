@@ -99,7 +99,7 @@ func listInternetGateways(ctx context.Context, client InternetGatewayAPI, scope 
 			firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, ig.InternetGatewayId, tagMap)
 			if err != nil {
 				logging.Errorf("[Internet Gateway] Unable to retrieve first seen tag for %s: %s", aws.ToString(ig.InternetGatewayId), err)
-				return nil, err
+				continue
 			}
 
 			if shouldIncludeInternetGateway(ig, firstSeenTime, cfg) {

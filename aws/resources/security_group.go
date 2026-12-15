@@ -96,8 +96,8 @@ func listSecurityGroups(ctx context.Context, client SecurityGroupAPI, cfg config
 		for _, group := range page.SecurityGroups {
 			firstSeenTime, err := util.GetOrCreateFirstSeen(ctx, client, group.GroupId, util.ConvertTypesTagsToMap(group.Tags))
 			if err != nil {
-				logging.Error("unable to retrieve first seen tag")
-				return nil, err
+				logging.Errorf("Unable to retrieve first seen tag for security group %s: %v", aws.ToString(group.GroupId), err)
+				continue
 			}
 
 			if shouldIncludeSecurityGroup(group, firstSeenTime, cfg, defaultOnly) {

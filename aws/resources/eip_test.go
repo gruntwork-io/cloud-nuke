@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 type mockEIPAddressesClient struct {
 	DescribeAddressesOutput ec2.DescribeAddressesOutput
 	ReleaseAddressOutput    ec2.ReleaseAddressOutput
+	CreateTagsErr           map[string]error
 }
 
 func (m *mockEIPAddressesClient) DescribeAddresses(ctx context.Context, params *ec2.DescribeAddressesInput, optFns ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
@@ -29,6 +31,9 @@ func (m *mockEIPAddressesClient) ReleaseAddress(ctx context.Context, params *ec2
 }
 
 func (m *mockEIPAddressesClient) CreateTags(ctx context.Context, params *ec2.CreateTagsInput, optFns ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
+	if err := m.CreateTagsErr[params.Resources[0]]; err != nil {
+		return nil, err
+	}
 	return &ec2.CreateTagsOutput{}, nil
 }
 
@@ -92,6 +97,32 @@ func TestListEIPAddresses(t *testing.T) {
 			require.Equal(t, tc.expected, aws.ToStringSlice(ids))
 		})
 	}
+}
+
+func TestListEIPAddresses_SkipsAddressReleasedDuringScan(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+	mock := &mockEIPAddressesClient{
+		DescribeAddressesOutput: ec2.DescribeAddressesOutput{
+			Addresses: []types.Address{
+				{AllocationId: aws.String("eipalloc-gone")},
+				{
+					AllocationId: aws.String("eipalloc-1"),
+					Tags: []types.Tag{
+						{Key: aws.String(util.FirstSeenTagKey), Value: aws.String(util.FormatTimestamp(time.Now()))},
+					},
+				},
+			},
+		},
+		CreateTagsErr: map[string]error{
+			"eipalloc-gone": errors.New("InvalidAllocationID.NotFound"),
+		},
+	}
+
+	ids, err := listEIPAddresses(ctx, mock, resource.Scope{}, config.ResourceType{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"eipalloc-1"}, aws.ToStringSlice(ids))
 }
 
 func TestReleaseEIPAddress(t *testing.T) {
