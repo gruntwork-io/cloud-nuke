@@ -129,7 +129,7 @@ func NewGcpResource[C any](r *resource.Resource[C]) GcpResource {
 
 // NewGcpResourceWithLocationScope creates a GcpResourceAdapter for a resource
 // whose location is decided some other way.
-func NewGcpResourceWithLocationScope[C any](r *resource.Resource[C], scope LocationScope) GcpResource {
+func NewGcpResourceWithLocationScope[C any](r *resource.Resource[C], scope LocationScope) *GcpResourceAdapter[C] {
 	adapter := &GcpResourceAdapter[C]{Resource: r, locationScope: scope}
 
 	// The adapter wraps the lister so the location filter runs in one audited

@@ -88,6 +88,33 @@ func TestAGlobalGenericGCPTypeHasNoLocation(t *testing.T) {
 	require.ErrorAs(t, err, &LocationFilterNotApplicableError{})
 }
 
+// --region keeps a zone of the region it names, but a region or a multi-region only by its own name:
+// us keeps the multi-region us and nothing in us-central1, as europe keeps nothing in europe-west1.
+func TestARegionFilterKeepsAZoneOfTheRegionButNoRegionThatSharesItsPrefix(t *testing.T) {
+	typ := clouddriver.Type{Type: "compute.googleapis.com/Disk", ScopeKinds: []string{"region", "zone"}, Methods: []string{"list", "delete"}, Taggable: true}
+	fixtures := func() []clouddriver.Resource {
+		var out []clouddriver.Resource
+		for _, scope := range []string{"us", "us-central1", "us-central1-a", "europe-west1"} {
+			out = append(out, clouddriver.Resource{NativeID: "projects/p/" + scope + "/disks/d", Scope: scope, Name: "d", Tags: map[string]string{}, Deletable: true})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		cfg  GcpConfig
+		want []string
+	}{
+		{GcpConfig{Locations: []string{"us"}}, []string{"projects/p/us/disks/d"}},
+		{GcpConfig{Locations: []string{"europe"}}, []string{}},
+		{GcpConfig{Locations: []string{"us-central1"}}, []string{"projects/p/us-central1/disks/d", "projects/p/us-central1-a/disks/d"}},
+		{GcpConfig{ExcludeLocations: []string{"us"}}, []string{"projects/p/us-central1/disks/d", "projects/p/us-central1-a/disks/d", "projects/p/europe-west1/disks/d"}},
+	} {
+		r := genericOf(t, typ, fixtures(), c.cfg)
+		ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+		require.NoError(t, err)
+		require.Equal(t, c.want, ids, "%+v", c.cfg)
+	}
+}
+
 // A scope the driver could not read fails the type only when --region keeps it: one outside the
 // filter holds nothing the run would take, so the rest of the type is still listed.
 func TestAGenericGCPTypeFailsOnlyForAnUnreadScopeTheFilterKeeps(t *testing.T) {

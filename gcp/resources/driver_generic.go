@@ -3,6 +3,7 @@ package resources
 import (
 	"context"
 	"fmt"
+	"regexp"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
@@ -13,46 +14,52 @@ import (
 // NewGeneric is a resource type of its own for the GCP cloud driver's type t, named as t.Names says,
 // which lists and deletes t's resources through the driver. Its config section's filters match the
 // name, labels and creation time the driver reports, and it leaves out what the driver says cannot be
-// deleted. --region keeps the resources in the regions and zones it names.
+// deleted. --region keeps the resources in the locations it names.
 func NewGeneric(t clouddriver.Type) GcpResource {
 	name, key := t.Names()
-	var known clouddriver.IDs
-	var filter GcpConfig
 	scope := LocationAppliedByLister
 	if t.Global() {
 		scope = LocationNone
 	}
+	return throughDriver(name, 0, func(c config.Config) config.ResourceType { return c.Section(key) }, scope, t.Type, driverOptions{})
+}
+
+// throughDriver is a resource type named name that lists and deletes driverType's resources through
+// the GCP cloud driver, in batches of batch, with the config section configGetter reads. Its filters
+// match what o says, and it leaves out what the driver says cannot be deleted. --region keeps the
+// resources in the locations it names.
+func throughDriver(name string, batch int, configGetter func(config.Config) config.ResourceType, scope LocationScope, driverType string, o driverOptions) *GcpResourceAdapter[*clouddriver.Client] {
+	var known clouddriver.IDs
+	var filter GcpConfig
 	return NewGcpResourceWithLocationScope(&resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: name,
+		BatchSize:        batch,
 		InitClient: WrapGcpInitClient(func(r *resource.Resource[*clouddriver.Client], cfg GcpConfig) {
 			r.Scope.ProjectID = cfg.ProjectID
 			filter = cfg
-			client, err := clouddriver.Open(context.Background(), clouddriver.Path("gcp"), cfg.ProjectID)
-			if err != nil {
-				r.InitializationError = err
-				return
-			}
-			r.Client = client
+			// Each attempt sets the outcome, so a later Init that succeeds clears an earlier failure.
+			r.Client, r.InitializationError = clouddriver.Open(context.Background(), clouddriver.Path("gcp"), cfg.ProjectID)
 		}),
-		ConfigGetter: func(c config.Config) config.ResourceType { return c.Section(key) },
+		ConfigGetter: configGetter,
 		Lister: func(ctx context.Context, d *clouddriver.Client, _ resource.Scope, cfg config.ResourceType) ([]*string, error) {
-			found, unread, err := d.List(ctx, t.Type, "all", false)
+			found, unread, err := d.List(ctx, driverType, "all", o.includeProperties())
 			if err != nil {
 				return nil, err
 			}
 			// A scope the location filter leaves out holds nothing the run would take, so only one it
 			// keeps fails the type.
 			for _, sc := range unread {
-				if zoneMatchesLocationFilter(filter, sc.Scope) {
-					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", t.Type, sc.Scope, sc.Error)
+				if scopeMatchesLocationFilter(filter, sc.Scope) {
+					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", driverType, sc.Scope, sc.Error)
 				}
 			}
 			var keep []*string
 			for _, one := range found {
-				if !deletable(one) || !zoneMatchesLocationFilter(filter, one.Scope) {
+				if !deletable(one) || !scopeMatchesLocationFilter(filter, one.Scope) {
 					continue
 				}
-				if !cfg.ShouldInclude(config.ResourceValue{Name: &one.Name, Time: one.CreatedAt, Tags: one.Tags}) {
+				name := o.nameOf(one)
+				if !cfg.ShouldInclude(config.ResourceValue{Name: &name, Time: o.timeOf(one), Tags: one.Tags}) {
 					continue
 				}
 				known.Put(one.NativeID, one)
@@ -60,8 +67,22 @@ func NewGeneric(t clouddriver.Type) GcpResource {
 			}
 			return keep, nil
 		},
-		Nuker: known.Nuker(false, t.Type),
+		Nuker: known.Nuker(false, driverType),
 	}, scope)
+}
+
+// zoneName matches a zone, such as us-central1-a, as opposed to a region or a multi-region such as
+// us, as the GCP driver tells them apart.
+var zoneName = regexp.MustCompile(`^[a-z]+(-[a-z]+)+\d+-[a-z]$`)
+
+// scopeMatchesLocationFilter reports whether a resource in the driver's scope survives the --region
+// filter. A zone matches itself or its region, as a Compute Engine instance does; a region, a
+// multi-region such as us, or global matches only itself, so --region us keeps nothing in us-central1.
+func scopeMatchesLocationFilter(cfg GcpConfig, scope string) bool {
+	if zoneName.MatchString(scope) {
+		return zoneMatchesLocationFilter(cfg, scope)
+	}
+	return cfg.MatchesLocationFilter(scope)
 }
 
 // deletable reports whether the driver says one can be deleted, logging why not when it cannot.

@@ -2,6 +2,7 @@ package gcp
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
@@ -22,18 +23,17 @@ func getRegisteredResources() []GcpResource {
 		resources.NewArtifactRegistryRepositories(),
 		resources.NewPubSubTopics(),
 		resources.NewCloudSQLInstances(),
-		resources.NewCloudRunServices(),
+		resources.DriverBacked(resources.NewCloudRunServices(), "run.googleapis.com/Service"),
 	}
 }
 
-// nativeDriverTypes are the GCP cloud driver's types that the types above list and delete, which no
-// generic resource type takes as well.
+// nativeDriverTypes are the GCP cloud driver's types that cloud-nuke's own code, not the driver, lists
+// and deletes for one of the types above, which no generic resource type takes as well.
 var nativeDriverTypes = map[string]bool{
 	"artifactregistry.googleapis.com/Repository": true,
 	"cloudfunctions.googleapis.com/Function":     true,
 	"compute.googleapis.com/Instance":            true,
 	"pubsub.googleapis.com/Topic":                true,
-	"run.googleapis.com/Service":                 true,
 	"sqladmin.googleapis.com/Instance":           true,
 	"storage.googleapis.com/Bucket":              true,
 }
@@ -76,12 +76,24 @@ func genericTypes(projectID string) ([]clouddriver.Type, error) {
 	if err != nil {
 		return nil, err
 	}
+	return generic(types), nil
+}
+
+// generic picks, of the driver's types, the ones that get a resource type of their own: none that
+// one of the types above lists and deletes, through the driver or through cloud-nuke's own code.
+func generic(types []clouddriver.Type) []clouddriver.Type {
+	covered := maps.Clone(nativeDriverTypes)
 	names := map[string]bool{}
 	for _, r := range getRegisteredResources() {
 		names[r.ResourceName()] = true
+		if d, ok := r.(interface{ DriverTypes() []string }); ok {
+			for _, t := range d.DriverTypes() {
+				covered[t] = true
+			}
+		}
 	}
 	taken := func(name, key string) bool { return names[name] || config.IsField(key) }
-	return clouddriver.Generic(types, nativeDriverTypes, taken), nil
+	return clouddriver.Generic(types, covered, taken)
 }
 
 // GetAllRegisteredResources returns pointers to all registered GCP resources
