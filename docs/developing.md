@@ -66,6 +66,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 - An AMI is deregistered together with the snapshots only it uses, in one call, where cloud-nuke's own code deletes each snapshot afterwards and logs the ones another AMI still uses.
 - A KMS key is scheduled for deletion with its own pending window, 30 days by default, where cloud-nuke's own code asks for 7.
 - A multi-Region replica KMS key belongs to the generic type `kms-replica-key`, which matches it by its key ID rather than its aliases, where cloud-nuke's own code lists it as a `kms-customer-key`.
+- A network interface the config leaves out by name or tag gets no first-seen tag, where cloud-nuke's own code stamps it, so a later run that takes it ages it from that run.
 
 ### Adding or Moving a Type
 
@@ -73,7 +74,7 @@ Find the case that fits the type:
 
 1. The driver lists and deletes it, its resources carry tags, and cloud-nuke needs nothing special for it. Write no code: it is already a generic type. With the driver set, `aws --list-resource-types` shows it, named as [Generic Types](#generic-types) describes.
 2. It needs a stable cloud-nuke name, its own config section, or a rule, such as skipping a default, naming from a tag or deleting another resource first. Wrap a cloud-nuke resource in `resources.DriverBacked(resource, driverType, options...)` in [`aws/resource_registry.go`](../aws/resource_registry.go), with the options in the table below. To move a type cloud-nuke already has, that line is the only change. A type new to cloud-nuke also needs its file in `aws/resources/`, which gives its name, batch size, config section, and the list and delete that run without a driver, and a field in `config.Config` in `config/config.go`, added to `allResourceTypes` too. Its place in the registry sets when it is deleted. When no option covers a rule, add one to `aws/resources/driver_backed.go`, with a test against the stand-in driver in `driver_backed_test.go`.
-3. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry and add its driver type to `nativeDriverTypes` so no generic type takes it too. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only`.
+3. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry and add its driver type to `nativeDriverTypes` so no generic type takes it too. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` and `network-interface` do for `default_only`.
 
 The options:
 

@@ -202,7 +202,7 @@ func regionalResources() []resources.AwsResource {
 		// 1. Route Tables (custom route tables must be disassociated and deleted before subnets/VPC)
 		resources.DriverBacked(resources.NewRouteTable(), "AWS::EC2::RouteTable", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SubnetRouteTableAssociation"), resources.DefaultsByVPC(func(c config.Config) bool { return c.RouteTable.DefaultOnly })),
 		// 2. Network Interfaces (ENIs must be deleted before security groups and subnets)
-		resources.NewNetworkInterface(),
+		resources.NativeWhen(resources.NewNetworkInterface(), func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, "AWS::EC2::NetworkInterface", resources.NameFromTag("Name"), resources.OnlyWhen("InterfaceType", "interface"), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 3. Security Groups (must be deleted before VPC, after ENIs that reference them)
 		resources.NativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId")),
 		// 4. Network ACLs (must be deleted before subnets)
@@ -232,12 +232,11 @@ func regionalResources() []resources.AwsResource {
 // nativeDriverTypes are the driver types that cloud-nuke's own code, not the driver, lists and
 // deletes for one of the types above, which no generic resource type takes as well.
 var nativeDriverTypes = map[string]bool{
-	"AWS::EC2::NetworkInterface": true,
-	"AWS::EC2::PlacementGroup":   true,
-	"AWS::Lambda::Layer":         true,
-	"AWS::Macie::Member":         true,
-	"AWS::Macie::Session":        true,
-	"AWS::SecurityHub::Hub":      true,
+	"AWS::EC2::PlacementGroup": true,
+	"AWS::Lambda::Layer":       true,
+	"AWS::Macie::Member":       true,
+	"AWS::Macie::Session":      true,
+	"AWS::SecurityHub::Hub":    true,
 }
 
 // genericResources returns a generic resource type for each generic driver type in the global

@@ -830,3 +830,40 @@ func TestNamesFromReferencingFailsOnAnUnreadableName(t *testing.T) {
 	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.ErrorContains(t, err, "could not read")
 }
+
+// A run without default_only lists network interfaces through the driver as cloud-nuke's own code
+// lists them: only those of type interface, named by their Name tag. An interface's delete first
+// releases the Elastic IPs of the instance it is attached to, then terminates the instance, and leaves
+// the instance and Elastic IP of an interface the run keeps.
+func TestAnInterfaceGoesAfterItsInstanceAndTheInstancesElasticIPs(t *testing.T) {
+	const eni, instance, eip = "AWS::EC2::NetworkInterface", "AWS::EC2::Instance", "AWS::EC2::EIP"
+	seen := util.FormatTimestamp(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))
+	named := func(name string) map[string]string {
+		return map[string]string{"Name": name, util.FirstSeenTagKey: seen}
+	}
+	ofType := func(typ string) json.RawMessage { return json.RawMessage(`{"InterfaceType":"` + typ + `"}`) }
+	web, kept := "aws/"+eni+"/us-east-1/eni-1", "aws/"+eni+"/us-east-1/eni-3"
+	vm, other := "aws/"+instance+"/us-east-1/i-1", "aws/"+instance+"/us-east-1/i-2"
+	address := "aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1"
+	// driverBacked starts the stand-in driver the wrapped type then lists through.
+	driverBacked(t, []clouddriver.Resource{
+		{ID: web, Type: eni, Scope: "us-east-1", Tags: named("web"), Deletable: true, Properties: ofType("interface")},
+		{ID: "aws/" + eni + "/us-east-1/eni-2", Type: eni, Scope: "us-east-1", Tags: named("web"), Deletable: true, Properties: ofType("lambda")},
+		{ID: kept, Type: eni, Scope: "us-east-1", Tags: named("db"), Deletable: true, Properties: ofType("interface")},
+		{ID: vm, Type: instance, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: web, Property: "NetworkInterfaces.NetworkInterfaceId"}}},
+		{ID: other, Type: instance, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: kept, Property: "NetworkInterfaces.NetworkInterfaceId"}}},
+		{ID: address, Type: eip, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: vm, Property: "InstanceId"}}},
+		{ID: "aws/" + eip + "/us-east-1/5.6.7.8|eipalloc-2", Type: eip, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: other, Property: "InstanceId"}}},
+	}, NewNetworkInterface(), eni)
+	r := NativeWhen(NewNetworkInterface(), func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, eni,
+		NameFromTag("Name"), OnlyWhen("InterfaceType", "interface"), FirstSeenAge(), AlsoDelete(eip), AlsoDelete(instance))
+	r.Init(aws.Config{Region: "us-east-1"}, "")
+	cfg := config.Config{NetworkInterface: config.EC2ResourceType{ResourceType: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^web$")}}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"eni-1"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{address, vm, web}, clouddrivertest.Deleted(t))
+}

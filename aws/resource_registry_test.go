@@ -107,4 +107,6 @@ func TestAMovedTypeListsAndDeletesThroughTheDriver(t *testing.T) {
 	}
 	assert.Equal(t, []string{"AWS::KMS::Key"}, covers["kms-customer-key"])
 	assert.NotContains(t, nativeDriverTypes, "AWS::KMS::Key")
+	assert.Equal(t, []string{"AWS::EC2::NetworkInterface", "AWS::EC2::EIP", "AWS::EC2::Instance"}, covers["network-interface"])
+	assert.NotContains(t, nativeDriverTypes, "AWS::EC2::NetworkInterface")
 }
