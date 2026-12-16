@@ -2,7 +2,6 @@ package clouddriver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -50,7 +49,8 @@ type DeleteOptions struct {
 	// Lift turns off first the protections the driver can lift, as liftProtections does.
 	Lift bool
 	// Timeout bounds how long the whole call may take, sent as timeoutSeconds, rounded up to a whole
-	// second. Zero sends none, so the driver waits until the cloud finishes each resource.
+	// second. Zero sends none, so the driver waits until the cloud finishes each resource. A call that
+	// sets one holds no more resources than the driver deletes at once, as DeleteInTurn sends it.
 	Timeout time.Duration
 }
 
@@ -63,13 +63,6 @@ func (o DeleteOptions) timeoutSeconds() int {
 		return 0
 	}
 	return min(int(math.Ceil(o.Timeout.Seconds())), maxTimeoutSeconds)
-}
-
-// Nuker deletes what the run reports as each identifier through the driver, as NukerWith does, in
-// calls that turn off the protections the driver can lift first when lift is set, and that wait until
-// the cloud finishes.
-func (ids *IDs) Nuker(lift bool, order ...string) resource.NukerFunc[*Client] {
-	return ids.NukerWith(func(string) DeleteOptions { return DeleteOptions{Lift: lift} }, order...)
 }
 
 // NukerWith deletes what the run reports as each identifier through the driver, in calls that how
@@ -310,13 +303,14 @@ func components(found []Resource) [][]string {
 
 // DeleteInTurn deletes each of calls in turn, each driver type's resources in calls of their own,
 // as how sets them up for the type, at most 100 resources in one call, since the driver refuses a
-// larger one whole. It returns why each resource was not deleted, by its driver ID, with nothing for
-// one that counts as deleted: deleted, already gone, or kept restorable for a while. A status the
-// protocol does not define, or a resource the driver did not answer for, is a failure. On AWS, a
-// delete the call's timeout ended first is a warning, as ranOut says. A resource that one not deleted
-// references is not sent, since the cloud would refuse it, and fails, though not as a warning, since
-// nothing tried it: the run fails unless a later round deletes it. A resource is sent once, however
-// often calls name it, since the driver refuses a call that names an ID twice.
+// larger one whole. A call with a timeout holds at most as many as the driver deletes at once, its
+// maxParallel, so the timeout runs from each resource's own start rather than while it waits behind
+// others. It returns why each resource was not deleted, by its driver ID, as the driver said, with
+// nothing for one that counts as deleted: deleted, already gone, or kept restorable for a while. A
+// status the protocol does not define, or a resource the driver did not answer for, is a failure. A
+// resource that one not deleted references is not sent, since the cloud would refuse it, and fails,
+// since nothing tried it: the run fails unless a later round deletes it. A resource is sent once,
+// however often calls name it, since the driver refuses a call that names an ID twice.
 func DeleteInTurn(ctx context.Context, c *Client, calls [][]Resource, how func(driverType string) DeleteOptions) map[string]error {
 	referrers := map[string][]string{}
 	for _, call := range calls {
@@ -349,8 +343,12 @@ func DeleteInTurn(ctx context.Context, c *Client, calls [][]Resource, how func(d
 		}
 		for _, typ := range types {
 			o := how(typ)
+			size := 100
+			if o.Timeout > 0 {
+				size = min(size, c.parallel())
+			}
 			of := slices.DeleteFunc(slices.Clone(send), func(r Resource) bool { return r.Type != typ })
-			for batch := range slices.Chunk(of, 100) {
+			for batch := range slices.Chunk(of, size) {
 				outcomes, err := c.Delete(ctx, batch, o)
 				byID := map[string]DeleteResult{}
 				for _, o := range outcomes {
@@ -358,13 +356,22 @@ func DeleteInTurn(ctx context.Context, c *Client, calls [][]Resource, how func(d
 				}
 				for _, r := range batch {
 					if err := outcome(r.ID, byID, err); err != nil {
-						failed[r.ID] = c.ranOut(err, o.Timeout)
+						failed[r.ID] = err
 					}
 				}
 			}
 		}
 	}
 	return failed
+}
+
+// parallel is how many resources the driver deletes at once: the maxParallel its configure answered,
+// or the protocol's default of 8 when it answered none.
+func (d *Client) parallel() int {
+	if d.maxParallel > 0 {
+		return d.maxParallel
+	}
+	return 8
 }
 
 // outcome is why the delete of id, which a call answered with byID or failed with err, did not
@@ -383,29 +390,3 @@ func outcome(id string, byID map[string]DeleteResult, err error) error {
 	}
 	return nil
 }
-
-// ranOut is err as the run reads it, for a delete whose call had timeout to finish. On AWS, a delete
-// the timeout ended, timedOut while the cloud may still finish it or cancelled before the driver
-// started it, reads as a wait of cloud-nuke's own code that ran out: a warning, which a later round
-// tries again. That retry carries the same expect, so it deletes no other resource, and counts as
-// deleted once the driver finds the first delete finished.
-func (d *Client) ranOut(err error, timeout time.Duration) error {
-	var e *Error
-	if d.cloud != "aws" || timeout <= 0 || !errors.As(err, &e) || e.Kind != "timedOut" && e.Kind != "cancelled" {
-		return err
-	}
-	return &timedOut{err: e, timeout: timeout}
-}
-
-// timedOut is a delete its call's timeout of timeout ended. Its message says what cloud-nuke's own
-// code says of a wait that ran out, which IsWarningError reads as a warning.
-type timedOut struct {
-	err     *Error
-	timeout time.Duration
-}
-
-func (e *timedOut) Error() string {
-	return fmt.Sprintf("exceeded max wait time of %s: %v", e.timeout, e.err)
-}
-
-func (e *timedOut) Unwrap() error { return e.err }

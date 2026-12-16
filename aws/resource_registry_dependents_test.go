@@ -445,9 +445,9 @@ func TestAVPCsDeleteTakesThePeeringConnectionsItAccepted(t *testing.T) {
 }
 
 // AWS deletes the Systems Manager parameter that holds a key pair's private key with the key pair,
-// which cloud-nuke's own code leaves, so a key pair whose parameter the run keeps, by its
-// cloud-nuke-excluded tag or the ssm-parameter section's rules, is left out, and so is one whose
-// parameter the driver could not read.
+// which cloud-nuke's own code leaves, so a key pair whose parameter the run keeps, since it does not
+// select ssm-parameter, or by the parameter's cloud-nuke-excluded tag or the ssm-parameter section's
+// rules, is left out, and so is one whose parameter the driver could not read.
 func TestAKeyPairWhoseParameterTheRunKeepsIsLeftOut(t *testing.T) {
 	const keyPair, parameter = "AWS::EC2::KeyPair", "AWS::SSM::Parameter"
 	key := func(n string) clouddriver.Resource {
@@ -465,7 +465,10 @@ func TestAKeyPairWhoseParameterTheRunKeepsIsLeftOut(t *testing.T) {
 			ReadError: &clouddriver.Error{Kind: "accessDenied", Message: "denied"}},
 	})
 	cfg := config.Config{SSMParameter: config.ResourceType{ExcludeRule: config.FilterRule{Tags: map[string]config.Expression{"team": {RE: *regexp.MustCompile("^core$")}}}}}
-	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	ids, err := r.GetAndSetIdentifiers(resources.WithSelection(context.Background(), func(string) bool { return true }), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{"key-1", "key-4"}, ids)
+	ids, err = r.GetAndSetIdentifiers(resources.WithSelection(context.Background(), func(rt string) bool { return rt == "ec2-keypairs" }), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"key-4"}, ids, "a run that does not delete ssm-parameter keeps every parameter")
 }

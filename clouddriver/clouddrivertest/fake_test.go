@@ -1,15 +1,12 @@
 package clouddrivertest
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
-	"github.com/gruntwork-io/cloud-nuke/util"
-	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,19 +27,7 @@ func open(t *testing.T, cloud string, resources []clouddriver.Resource) *clouddr
 	return c
 }
 
-// warnings captures what the run tells a person while run runs.
-func warnings(t *testing.T, run func()) string {
-	t.Helper()
-	var said bytes.Buffer
-	previous := pterm.Warning.Writer
-	pterm.Warning.Writer = &said
-	t.Cleanup(func() { pterm.Warning.Writer = previous })
-	run()
-	return said.String()
-}
-
-// A disabled scope lists nothing and is not unread. One whose reason may hide resources is told to a
-// person; one where the cloud does not offer the type is not.
+// A disabled scope lists nothing and is not unread, and says why.
 func TestADisabledScopeListsNothing(t *testing.T) {
 	resources := []clouddriver.Resource{
 		{ID: "aws/vpc/us-east-1/a", Type: vpc, Scope: "us-east-1", Deletable: true},
@@ -51,18 +36,18 @@ func TestADisabledScopeListsNothing(t *testing.T) {
 	DisableScopes(t, map[string]string{"eu-south-2": "regionNotEnabled", "ap-east-2": "notOffered"})
 	c := open(t, "aws", resources)
 	for _, scopes := range []any{[]string{"us-east-1", "eu-south-2", "ap-east-2"}, "all"} {
-		var found []clouddriver.Resource
-		var unread []clouddriver.Scope
-		said := warnings(t, func() {
-			var err error
-			found, unread, err = c.List(context.Background(), vpc, scopes, false)
-			require.NoError(t, err)
-		})
+		found, every, err := c.List(context.Background(), vpc, scopes, false)
+		require.NoError(t, err)
 		require.Len(t, found, 1, scopes)
 		require.Equal(t, "aws/vpc/us-east-1/a", found[0].ID)
-		require.Empty(t, unread)
-		require.Contains(t, said, "eu-south-2 (regionNotEnabled)")
-		require.NotContains(t, said, "ap-east-2")
+		disabled := map[string]string{}
+		for _, sc := range every {
+			require.False(t, sc.Unread(), sc.Scope)
+			if sc.Status == "disabled" {
+				disabled[sc.Scope] = sc.Reason
+			}
+		}
+		require.Equal(t, map[string]string{"eu-south-2": "regionNotEnabled", "ap-east-2": "notOffered"}, disabled)
 	}
 }
 
@@ -105,18 +90,4 @@ func TestADeleteOfAReplacedResourceIsAnExpectMismatch(t *testing.T) {
 	require.Len(t, results, 1)
 	require.Equal(t, "expectMismatch", results[0].Error.Kind)
 	require.Empty(t, Deleted(t))
-}
-
-// The stand-in says which cloud it serves, so a dependency warns on AWS and fails on Google Cloud.
-func TestTheStandInServesTheCloudItIsUsedFor(t *testing.T) {
-	for cloud, warns := range map[string]bool{"aws": true, "gcp": false} {
-		t.Run(cloud, func(t *testing.T) {
-			r := clouddriver.Resource{ID: cloud + "/net/refused", Type: vpc, Scope: "global", Deletable: true}
-			c := open(t, cloud, []clouddriver.Resource{r})
-			results, err := c.Delete(context.Background(), []clouddriver.Resource{r}, clouddriver.DeleteOptions{})
-			require.NoError(t, err)
-			require.Len(t, results, 1)
-			require.Equal(t, warns, util.IsWarningError(results[0].Error))
-		})
-	}
 }

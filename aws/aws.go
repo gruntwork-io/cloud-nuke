@@ -33,9 +33,11 @@ func GetAllResources(c context.Context, query *Query, configObj config.Config, c
 	configObj.AddEC2DefaultOnly(query.DefaultOnly)
 
 	c = context.WithValue(c, util.ExcludeFirstSeenTagKey, query.ExcludeFirstSeen)
+	include := func(resourceType string) bool { return IsNukeable(resourceType, query.ResourceTypes) }
+	c = resources.WithSelection(c, include)
 
 	found, err := resource.Scan(c, &provider{regions: query.Regions}, resource.ScanRequest{
-		Include:     func(resourceType string) bool { return IsNukeable(resourceType, query.ResourceTypes) },
+		Include:     include,
 		Config:      configObj,
 		Parallelism: query.Parallelism,
 	}, collector)
