@@ -1,5 +1,6 @@
 // Package clouddrivertest runs a stand-in cloud driver for tests: the test binary itself, started
-// again as the driver, answers configure, list and delete from resources the test gives it.
+// again as the driver, answers configure, list, get, update and delete from resources the test gives
+// it.
 package clouddrivertest
 
 import (
@@ -79,7 +80,7 @@ func ServeIfAsked() {
 }
 
 // Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. A list
-// answers the resources of its type in the scopes it names. A delete fails every ID unless it allows
+// answers the resources of its type in the scopes it names, and a get those with the IDs it names. A delete fails every ID unless it allows
 // cascades, which cloud-nuke always does, fails one whose expect differs from the resource's uid or
 // creation time with conflict, and fails a resource that is not deletable with notDeletable, as the
 // driver does. It also fails an ID it does not hold, where the driver would
@@ -227,6 +228,27 @@ func serve(resources []clouddriver.Resource) {
 				_ = f.Close()
 			}
 			answer(map[string]any{"results": results})
+		case "get":
+			var p struct {
+				IDs               []string `json:"ids"`
+				IncludeProperties bool     `json:"includeProperties"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			read := []clouddriver.Resource{}
+			failed := []any{}
+			for _, id := range p.IDs {
+				i := slices.IndexFunc(resources, func(r clouddriver.Resource) bool { return r.ID == id })
+				if i < 0 {
+					failed = append(failed, map[string]any{"id": id, "error": map[string]any{"kind": "notFound", "message": id + " does not exist"}})
+					continue
+				}
+				r := resources[i]
+				if !p.IncludeProperties {
+					r.Properties = nil
+				}
+				read = append(read, r)
+			}
+			answer(map[string]any{"resources": read, "errors": failed})
 		case "update":
 			var p struct {
 				ID     string           `json:"id"`

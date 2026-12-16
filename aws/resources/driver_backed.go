@@ -3,6 +3,7 @@ package resources
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -61,6 +62,11 @@ type driverOptions struct {
 	alsoVia map[string][]string
 	// alsoAll are the driver types whose resources in the region all go before a delete.
 	alsoAll []string
+	// before are the resources of other types that hold a value one being deleted holds, which go
+	// first; after those that hold a value a deleted one held, which go once it is gone.
+	before, after []match
+	// unset are the properties a delete first removes from the resources one being deleted names.
+	unset []unset
 	// keep holds each rule a resource's properties must meet to be listed.
 	keep []func(clouddriver.Resource) bool
 	// namesFrom, when set, names a resource by the resources of another type that name it.
@@ -75,7 +81,8 @@ type namesFrom struct {
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option reads.
 func (o driverOptions) includeProperties() bool {
-	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != "" || o.vpcProp != ""
+	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != "" || o.vpcProp != "" ||
+		len(o.before) > 0 || len(o.after) > 0 || len(o.unset) > 0
 }
 
 // AlsoList lists each of driverTypes too, as resources of the same cloud-nuke type, as cloud-nuke's
@@ -290,6 +297,78 @@ func AlsoDeleteAllOf(driverType string) DriverBackedOption {
 	return func(o *driverOptions) { o.alsoAll = append(o.alsoAll, driverType) }
 }
 
+// match is a rule by which the resources of driverType go with one being deleted: those whose
+// property at theirs holds a value it holds at ours, other than one spare finds.
+type match struct {
+	driverType, theirs, ours string
+	spare                    func(dependent, deleted clouddriver.Resource) bool
+}
+
+// AlsoDeleteMatching has a delete first delete, through the driver, each resource of driverType in
+// the region whose property at theirs holds a value one being deleted holds at ours, as cloud-nuke's
+// own code deregisters the AMIs that use an EBS snapshot before it deletes the snapshot. It is for
+// resources that name the one being deleted by a value the driver does not count as a reference, or
+// that may reference other resources of its type too, as an alias record names another zone. Either
+// path may pass through lists. A resource that spare finds, given it and the one it matched, is left.
+// A failure there is logged, and the delete goes on.
+func AlsoDeleteMatching(driverType, theirs, ours string, spare ...func(dependent, deleted clouddriver.Resource) bool) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.before = append(o.before, match{driverType, theirs, ours, anyOf(spare)})
+	}
+}
+
+// ThenDelete has a delete then delete, through the driver, each resource of driverType in the region
+// whose property at theirs holds a value one it deleted held at ours, as cloud-nuke's own code
+// deletes an AMI's snapshots once it deregisters the AMI. One that a resource of the deleted one's
+// type still holds is left, as a snapshot another AMI uses. Either path may pass through lists. A
+// failure there is logged, and the delete's own result stands.
+func ThenDelete(driverType, theirs, ours string) DriverBackedOption {
+	return func(o *driverOptions) { o.after = append(o.after, match{driverType, theirs, ours, anyOf(nil)}) }
+}
+
+// anyOf says whether any of rules finds a dependent, so none finds it when there are none.
+func anyOf(rules []func(dependent, deleted clouddriver.Resource) bool) func(dependent, deleted clouddriver.Resource) bool {
+	return func(dependent, deleted clouddriver.Resource) bool {
+		return slices.ContainsFunc(rules, func(rule func(dependent, deleted clouddriver.Resource) bool) bool { return rule(dependent, deleted) })
+	}
+}
+
+// ZoneApexNS says whether record is the NS record at the apex of zone, which Route 53 made with the
+// zone and deletes only with it, so cloud-nuke's own code leaves it.
+func ZoneApexNS(record, zone clouddriver.Resource) bool {
+	name := func(r clouddriver.Resource) string {
+		s, _ := r.Property("Name").(string)
+		return strings.TrimSuffix(s, ".")
+	}
+	return record.Property("Type") == "NS" && strings.EqualFold(name(record), name(zone))
+}
+
+// unset is a property a delete first removes from what one being deleted names by one of via, where
+// it holds that one's value at ours.
+type unset struct {
+	property, ours string
+	via            []string
+}
+
+// AlsoUnset has a delete first remove, through the driver, the property at property from each
+// resource one being deleted names by one of via, where it holds that one's value at ours, as
+// cloud-nuke's own code removes a policy as the permissions boundary of each user and role it bounds.
+// A failure there is logged, and the delete goes on.
+func AlsoUnset(property, ours string, via ...string) DriverBackedOption {
+	return func(o *driverOptions) { o.unset = append(o.unset, unset{property, ours, via}) }
+}
+
+// SkipWhenTagged leaves out a resource whose tag key has value, as cloud-nuke's own code leaves out
+// an AMI AWS manages.
+func SkipWhenTagged(key, value string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
+			v, ok := r.Tags[key]
+			return !ok || v != value
+		})
+	}
+}
+
 // LiftProtections has the delete turn off the protections the driver can lift first, as cloud-nuke's
 // own code turns off an RDS cluster's deletion protection. A resource whose protection the driver
 // cannot lift is listed, and its delete fails.
@@ -398,6 +477,9 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 		}
 	}
 	covers := slices.Concat([]string{driverType}, o.alsoList, o.also, o.alsoAll)
+	for _, m := range slices.Concat(o.before, o.after) {
+		covers = append(covers, m.driverType)
+	}
 	return &driverResource{covers: covers, AwsResourceAdapter: &AwsResourceAdapter[*clouddriver.Client]{Resource: &resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
@@ -598,35 +680,86 @@ func accountOf(ctx context.Context, cfg aws.Config) (string, error) {
 	return accounts[creds.AccessKeyID], nil
 }
 
-// nuker deletes what the run selected through the driver, after every resource of each type o.alsoAll
-// names, and the resources of each type o.also names that reference them.
+// nuker deletes what the run selected through the driver. First go every resource of each type
+// o.alsoAll names, the resources of each type o.also names that reference those selected, and those
+// o.before matches, and o.unset clears what those selected name. What o.after matches to the ones
+// deleted goes last.
 func (o driverOptions) nuker(known *clouddriver.IDs, driverType string) resource.NukerFunc[*clouddriver.Client] {
 	// The type's own resources go first, then those of each type AlsoList names, in its order.
 	nuke := known.Nuker(o.lift, append([]string{driverType}, o.alsoList...)...)
-	if len(o.also) == 0 && len(o.alsoAll) == 0 {
+	if len(o.also) == 0 && len(o.alsoAll) == 0 && len(o.before) == 0 && len(o.after) == 0 && len(o.unset) == 0 {
 		return nuke
 	}
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
 		for _, typ := range o.alsoAll {
 			deleteAll(ctx, d, typ, scope.Region)
 		}
+		var listed []clouddriver.Resource
 		targets := map[string]bool{}
 		for _, ident := range identifiers {
-			targets[known.Listed(aws.ToString(ident)).ID] = true
+			r := known.Listed(aws.ToString(ident))
+			listed = append(listed, r)
+			targets[r.ID] = true
 		}
-		deleteReferencing(ctx, d, o.also, o.alsoVia, scope.Region, targets)
-		return nuke(ctx, d, scope, resourceType, identifiers)
+		if len(o.also) > 0 {
+			deleteReferencing(ctx, d, o.also, o.alsoVia, scope.Region, targets)
+		}
+		for _, m := range o.before {
+			deleteMatching(ctx, d, m, scope.Region, listed, nil)
+		}
+		for _, u := range o.unset {
+			unsetFrom(ctx, d, u, listed)
+		}
+		results := nuke(ctx, d, scope, resourceType, identifiers)
+		if len(o.after) == 0 {
+			return results
+		}
+		var deleted []clouddriver.Resource
+		gone := map[string]bool{}
+		for _, res := range results {
+			if res.Error == nil {
+				r := known.Listed(res.Identifier)
+				deleted = append(deleted, r)
+				gone[r.ID] = true
+			}
+		}
+		if len(deleted) == 0 {
+			return results
+		}
+		// What the type's other resources still hold stays, as a snapshot another AMI uses.
+		rest, unread, err := d.List(ctx, driverType, []string{scope.Region}, true)
+		if err == nil && len(unread) > 0 {
+			err = unread[0].Error
+		}
+		if err != nil {
+			logging.Warnf("Could not list %s in %s to see what the resources deleted leave in use: %v", driverType, scope.Region, err)
+			return results
+		}
+		for _, m := range o.after {
+			held := map[string]bool{}
+			for _, r := range rest {
+				if !gone[r.ID] {
+					for _, v := range propertyValues(r, m.ours) {
+						held[v] = true
+					}
+				}
+			}
+			deleteMatching(ctx, d, m, scope.Region, deleted, held)
+		}
+		return results
 	}
 }
 
 // deleteReferencing deletes, type by type in the order types gives, every resource of those types in
 // region that references one of targets, and every one that references, or is named by, one of
-// another type that does: a network interface in a subnet of a VPC being deleted, or the internet
-// gateway a deleted VPC's gateway attachment names. A resource that only references one of its own
-// type, as a security group in another VPC whose rule names a group being deleted, is left, and so is
-// one reached only through another that names a kept resource of a target's type, as a route table
-// in a kept VPC that routes to a peering connection with a deleted one. It logs what it
-// cannot list or delete rather than fail, so the delete that needs them fails with AWS's own reason.
+// another type it deletes: a network interface in a subnet of a VPC being deleted, the internet
+// gateway a deleted VPC's gateway attachment names, or an allocation in a pool in a scope of an IPAM
+// being deleted. A resource that only references one of its own type, as a security group in another
+// VPC whose rule names a group being deleted, is left, and so is one reached only through another
+// that names a kept resource of a target's type, as a route table in a kept VPC that routes to a
+// peering connection with a deleted one. Within a type, one that another references goes after it,
+// as a parent IPAM pool after its child. It logs what it cannot list or delete rather than fail, so
+// the delete that needs them fails with AWS's own reason.
 func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []string, via map[string][]string, region string, targets map[string]bool) {
 	found := map[string][]clouddriver.Resource{}
 	for _, typ := range types {
@@ -654,18 +787,21 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			return targets[ref.ID] && !slices.Contains(via[r.Type], ref.Property)
 		})
 	}
-	// direct holds what references a target, by type; namedBy holds the types of those that name each
-	// other resource.
-	direct := map[string]map[string]bool{}
+	// reached holds what goes first, by type; namedBy holds the types of those that name each other
+	// resource.
+	reached := map[string]map[string]bool{}
 	namedBy := map[string][]string{}
+	reach := func(typ string, r clouddriver.Resource) {
+		reached[typ][r.ID] = true
+		for _, ref := range r.References {
+			namedBy[ref.ID] = append(namedBy[ref.ID], typ)
+		}
+	}
 	for typ, listed := range found {
-		direct[typ] = map[string]bool{}
+		reached[typ] = map[string]bool{}
 		for _, r := range listed {
 			if refers(r, targets) && !owned(r) {
-				direct[typ][r.ID] = true
-				for _, ref := range r.References {
-					namedBy[ref.ID] = append(namedBy[ref.ID], typ)
-				}
+				reach(typ, r)
 			}
 		}
 	}
@@ -680,18 +816,37 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			return !targets[ref.ID] && targetTypes[typeOf(ref.ID)]
 		})
 	}
+	// What references, or is named by, one reached of another type is reached too, until no more is.
+	left := map[string]bool{}
+	for grew := true; grew; {
+		grew = false
+		for _, typ := range types {
+			for _, r := range found[typ] {
+				if reached[typ][r.ID] || left[r.ID] {
+					continue
+				}
+				through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, reached[other]) }) ||
+					slices.ContainsFunc(namedBy[r.ID], func(other string) bool { return other != typ })
+				if !through {
+					continue
+				}
+				// One reached only through another belongs to a kept resource it names, as a route table in
+				// a kept VPC that routes to a peering connection with a deleted one, so it is left, and so
+				// is what is reached only through it.
+				if kept(r) {
+					logging.Debugf("Leaving %s: it belongs to a resource the run keeps", r.ID)
+					left[r.ID] = true
+					continue
+				}
+				reach(typ, r)
+				grew = true
+			}
+		}
+	}
 	for _, typ := range types {
 		var refs []clouddriver.Resource
 		for _, r := range found[typ] {
-			through := slices.ContainsFunc(types, func(other string) bool { return other != typ && refers(r, direct[other]) }) ||
-				slices.ContainsFunc(namedBy[r.ID], func(other string) bool { return other != typ })
-			if !direct[typ][r.ID] && !through {
-				continue
-			}
-			// One reached only through another belongs to a kept resource it names, as a route table in
-			// a kept VPC that routes to a peering connection with a deleted one, so it is left.
-			if !direct[typ][r.ID] && kept(r) {
-				logging.Debugf("Leaving %s: it belongs to a resource the run keeps", r.ID)
+			if !reached[typ][r.ID] {
 				continue
 			}
 			// What AWS deletes only with the resource, as a VPC's main route table, goes with it.
@@ -701,8 +856,158 @@ func deleteReferencing(ctx context.Context, d *clouddriver.Client, types []strin
 			}
 			refs = append(refs, r)
 		}
-		deleteFirst(ctx, d, typ, refs)
+		for _, round := range inRounds(refs) {
+			deleteFirst(ctx, d, typ, round)
+		}
 	}
+}
+
+// inRounds splits found, resources of one type, into the deletes that go one after another: one that
+// another of found references waits for it, as a parent IPAM pool waits for its child. Those that
+// only wait for each other go together, last.
+func inRounds(found []clouddriver.Resource) [][]clouddriver.Resource {
+	var rounds [][]clouddriver.Resource
+	for len(found) > 0 {
+		in := map[string]bool{}
+		for _, r := range found {
+			in[r.ID] = true
+		}
+		awaited := map[string]bool{}
+		for _, r := range found {
+			for _, ref := range r.References {
+				if ref.ID != r.ID && in[ref.ID] {
+					awaited[ref.ID] = true
+				}
+			}
+		}
+		var now, later []clouddriver.Resource
+		for _, r := range found {
+			if awaited[r.ID] {
+				later = append(later, r)
+			} else {
+				now = append(now, r)
+			}
+		}
+		if len(now) == 0 {
+			return append(rounds, later)
+		}
+		rounds = append(rounds, now)
+		found = later
+	}
+	return rounds
+}
+
+// deleteMatching deletes each resource of m's type in region whose property at m.theirs holds a value
+// one of from holds at m.ours, unless m spares it given that one, or it holds a value in held, which a
+// resource still in place holds. It logs what it cannot list or delete rather than fail.
+func deleteMatching(ctx context.Context, d *clouddriver.Client, m match, region string, from []clouddriver.Resource, held map[string]bool) {
+	owners := map[string][]clouddriver.Resource{}
+	for _, r := range from {
+		for _, v := range propertyValues(r, m.ours) {
+			owners[v] = append(owners[v], r)
+		}
+	}
+	if len(owners) == 0 {
+		return
+	}
+	listed, unread, err := d.List(ctx, m.driverType, []string{region}, true)
+	if err == nil && len(unread) > 0 {
+		err = unread[0].Error
+	}
+	if err != nil {
+		logging.Warnf("Could not list %s in %s to delete those that go with the resources deleted: %v", m.driverType, region, err)
+		return
+	}
+	var doomed []clouddriver.Resource
+	for _, dep := range listed {
+		vals := propertyValues(dep, m.theirs)
+		if !slices.ContainsFunc(vals, func(v string) bool {
+			return slices.ContainsFunc(owners[v], func(owner clouddriver.Resource) bool { return !m.spare(dep, owner) })
+		}) {
+			continue
+		}
+		if slices.ContainsFunc(vals, func(v string) bool { return held[v] }) {
+			logging.Debugf("Leaving %s: a resource the run keeps still uses it", dep.ID)
+			continue
+		}
+		if !dep.Deletable {
+			logging.Debugf("Leaving %s: %s", dep.ID, dep.NotDeletableReason)
+			continue
+		}
+		doomed = append(doomed, dep)
+	}
+	deleteFirst(ctx, d, m.driverType, doomed)
+}
+
+// unsetFrom removes u's property, through the driver, from each resource one of targets names by one
+// of u.via, where it holds that target's value at u.ours. It logs what it cannot read or change rather
+// than fail, so the delete that needs it gone fails with AWS's own reason.
+func unsetFrom(ctx context.Context, d *clouddriver.Client, u unset, targets []clouddriver.Resource) {
+	wants := map[string][]string{}
+	var ids []string
+	for _, t := range targets {
+		vals := propertyValues(t, u.ours)
+		for _, ref := range t.References {
+			if !slices.Contains(u.via, ref.Property) {
+				continue
+			}
+			if _, seen := wants[ref.ID]; !seen {
+				ids = append(ids, ref.ID)
+			}
+			wants[ref.ID] = append(wants[ref.ID], vals...)
+		}
+	}
+	// The driver reads at most 100 IDs in one get.
+	for batch := range slices.Chunk(ids, 100) {
+		found, failed, err := d.Get(ctx, batch, true)
+		if err != nil {
+			logging.Warnf("Could not read what the resources being deleted name, to clear their %s: %v", u.property, err)
+			continue
+		}
+		for _, f := range failed {
+			logging.Warnf("Could not read %s to clear its %s: %v", f.ID, u.property, f.Error)
+		}
+		for _, r := range found {
+			if !slices.ContainsFunc(propertyValues(r, u.property), func(v string) bool { return slices.Contains(wants[r.ID], v) }) {
+				continue
+			}
+			if err := d.Update(ctx, r, map[string]any{u.property: nil}); err != nil {
+				logging.Warnf("Could not clear the %s of %s, which a resource being deleted needs: %v", u.property, r.ID, err)
+			}
+		}
+	}
+}
+
+// propertyValues reads every value at a dotted path in r's properties, through each list on the way,
+// as BlockDeviceMappings.Ebs.SnapshotId reads the snapshot of each of an AMI's block devices.
+func propertyValues(r clouddriver.Resource, path string) []string {
+	var v any
+	if json.Unmarshal(r.Properties, &v) != nil {
+		return nil
+	}
+	var walk func(v any, keys []string) []string
+	walk = func(v any, keys []string) []string {
+		switch t := v.(type) {
+		case nil:
+			return nil
+		case []any:
+			var out []string
+			for _, e := range t {
+				out = append(out, walk(e, keys)...)
+			}
+			return out
+		case map[string]any:
+			if len(keys) == 0 {
+				return nil
+			}
+			return walk(t[keys[0]], keys[1:])
+		}
+		if len(keys) > 0 {
+			return nil
+		}
+		return []string{fmt.Sprint(v)}
+	}
+	return walk(v, strings.Split(path, "."))
 }
 
 // deleteAll deletes every resource of typ in region, as Macie's member accounts go before Macie is
@@ -720,20 +1025,22 @@ func deleteAll(ctx context.Context, d *clouddriver.Client, typ, region string) {
 	deleteFirst(ctx, d, typ, listed)
 }
 
-// deleteFirst deletes found, resources of typ that go before the resources being deleted, and logs
-// what it cannot delete.
+// deleteFirst deletes found, resources of typ that go with the resources being deleted, before or
+// after them, and logs what it deletes and what it cannot.
 func deleteFirst(ctx context.Context, d *clouddriver.Client, typ string, found []clouddriver.Resource) {
 	// The driver refuses a delete of more than 100 IDs whole.
 	for batch := range slices.Chunk(found, 100) {
 		results, err := d.Delete(ctx, batch, false)
 		if err != nil {
-			logging.Warnf("Could not delete the %s that go before the resources being deleted: %v", typ, err)
+			logging.Warnf("Could not delete the %s that go with the resources being deleted: %v", typ, err)
 			continue
 		}
 		for _, res := range results {
 			if res.Error != nil {
-				logging.Warnf("Could not delete %s, which goes before a resource being deleted: %v", res.ID, res.Error)
+				logging.Warnf("Could not delete %s, which goes with a resource being deleted: %v", res.ID, res.Error)
+				continue
 			}
+			logging.Debugf("Deleted %s, which goes with a resource being deleted", res.ID)
 		}
 	}
 }

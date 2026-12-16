@@ -902,3 +902,22 @@ func TestAlsoDeleteAllOfDeletesEveryMemberBeforeTheSession(t *testing.T) {
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{m("us-east-1", "444455556666"), m("us-east-1", "777788889999"), s}, clouddrivertest.Deleted(t))
 }
+
+// ThenDelete deletes what goes after a resource only once its delete succeeds: an AMI whose
+// deregistration AWS refused keeps its snapshot.
+func TestThenDeleteLeavesWhatAFailedDeleteStillUses(t *testing.T) {
+	const img, snap = "AWS::EC2::Image", "AWS::EC2::Snapshot"
+	ami := "aws/" + img + "/us-east-1/ami-1/refused"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: ami, Type: img, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"ImageId":"ami-1","BlockDeviceMappings":[{"Ebs":{"SnapshotId":"snap-1"}}]}`)},
+		{ID: "aws/" + snap + "/us-east-1/snap-1", Type: snap, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"SnapshotId":"snap-1"}`)},
+	}, NewAMIs(), img, IdentifyByProperty("ImageId"), ThenDelete(snap, "SnapshotId", "BlockDeviceMappings.Ebs.SnapshotId"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"ami-1"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err)
+	require.Error(t, results[0].Error)
+	require.Empty(t, clouddrivertest.Deleted(t))
+	require.Equal(t, [][]string{{ami}}, clouddrivertest.DeleteCalls(t))
+}

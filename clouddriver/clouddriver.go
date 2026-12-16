@@ -184,7 +184,8 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 	}
 	// Reading, deleting and turning off a protection before a delete, as cloud-nuke's own code does
 	// for some types, are all it needs; the driver refuses anything else for the session.
-	// Update is only for stamping a first-seen tag on a type the driver cannot date.
+	// Update is only for stamping a first-seen tag on a type the driver cannot date, and for clearing
+	// what keeps a resource from being deleted, as a policy that bounds a role's permissions.
 	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "update", "delete", "lift"}, "caller": "cloud-nuke"}
 	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
@@ -430,6 +431,27 @@ func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]De
 	}
 	err := d.call(ctx, "delete", params, &result)
 	return result.Results, err
+}
+
+// GetError is why the driver could not read one ID a get asked for.
+type GetError struct {
+	ID    string `json:"id"`
+	Error *Error `json:"error"`
+}
+
+// Get reads the resources with the driver IDs ids, at most 100, with each one's properties when
+// includeProperties is set. It returns those it read, and why it could not read the others.
+func (d *Client) Get(ctx context.Context, ids []string, includeProperties bool) ([]Resource, []GetError, error) {
+	var result struct {
+		Resources []Resource `json:"resources"`
+		Errors    []GetError `json:"errors"`
+	}
+	params := map[string]any{"ids": ids}
+	if includeProperties {
+		params["includeProperties"] = true
+	}
+	err := d.call(ctx, "get", params, &result)
+	return result.Resources, result.Errors, err
 }
 
 // Update sets properties of the resource with the driver ID id, as a JSON merge patch of its
