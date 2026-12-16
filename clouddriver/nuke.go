@@ -304,13 +304,15 @@ func components(found []Resource) [][]string {
 // DeleteInTurn deletes each of calls in turn, each driver type's resources in calls of their own,
 // as how sets them up for the type, at most 100 resources in one call, since the driver refuses a
 // larger one whole. A call with a timeout holds at most as many as the driver deletes at once, its
-// maxParallel, so the timeout runs from each resource's own start rather than while it waits behind
-// others. It returns why each resource was not deleted, by its driver ID, as the driver said, with
-// nothing for one that counts as deleted: deleted, already gone, or kept restorable for a while. A
-// status the protocol does not define, or a resource the driver did not answer for, is a failure. A
-// resource that one not deleted references is not sent, since the cloud would refuse it, and fails,
-// since nothing tried it: the run fails unless a later round deletes it. A resource is sent once,
-// however often calls name it, since the driver refuses a call that names an ID twice.
+// maxParallel, so none of its resources waits behind another of the same call. maxParallel is one
+// budget for the whole driver, which every region's and type's calls share, so a resource may still
+// wait for a slot another call holds, and its timeout counts that wait. It returns why each resource
+// was not deleted, by its driver ID, as the driver said, with nothing for one that counts as deleted:
+// deleted, already gone, or kept restorable for a while. A status the protocol does not define, or a
+// resource the driver did not answer for, is a failure. A resource that one not deleted references
+// is not sent, since the cloud would refuse it, and fails, since nothing tried it: the run fails
+// unless a later round deletes it. A resource is sent once, however often calls name it, since the
+// driver refuses a call that names an ID twice.
 func DeleteInTurn(ctx context.Context, c *Client, calls [][]Resource, how func(driverType string) DeleteOptions) map[string]error {
 	referrers := map[string][]string{}
 	for _, call := range calls {
