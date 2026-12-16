@@ -50,6 +50,7 @@ A failure keeps the error code AWS gave the driver, so it warns or fails as it d
 - A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
 - A delete that something still depends on, such as a security group an interface outside the run uses, may take about 15 minutes to warn, while Cloud Control retries it, where cloud-nuke's own code warns at once.
 - A resource already gone counts as deleted rather than a warning.
+- A `--dry-run` shows what the driver says it can delete, rather than the result of AWS's dry-run permission check, which some types' own code runs before it lists a resource as deletable.
 - A region the driver cannot read fails the type rather than skipping the resources it cannot read.
 - A resource whose first-seen tag the driver cannot stamp, or whose tag does not parse, is left out with a warning, where cloud-nuke's own code fails the type's list.
 - A CloudWatch composite alarm that another composite alarm watches fails its delete until the other is gone, where cloud-nuke's own code first clears its rule.
