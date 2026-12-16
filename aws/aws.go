@@ -6,7 +6,6 @@ import (
 	"slices"
 
 	"github.com/gruntwork-io/cloud-nuke/aws/resources"
-	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/reporting"
 	"github.com/gruntwork-io/cloud-nuke/resource"
@@ -15,14 +14,6 @@ import (
 
 // GetAllResources - Lists all aws resources
 func GetAllResources(c context.Context, query *Query, configObj config.Config, collector *reporting.Collector) (*AwsAccountResources, error) {
-	generic, err := genericTypes()
-	if err != nil {
-		return nil, err
-	}
-	// The run reads AWS's sections, and leaves those shaped for another cloud to that cloud's run.
-	if err := configObj.CheckCloudSections([]string{"aws"}, clouddriver.ConfigKeys(generic)); err != nil {
-		return nil, err
-	}
 	configObj.AddExcludeAfterTime(query.ExcludeAfter)
 	configObj.AddIncludeAfterTime(query.IncludeAfter)
 	configObj.AddIncludeTags(query.IncludeTags)

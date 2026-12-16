@@ -1,14 +1,10 @@
 package config
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
-	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -171,83 +167,14 @@ type Config struct {
 	ComputeInstance     ResourceType `yaml:"ComputeInstance"`
 	GcpCloudSQLInstance ResourceType `yaml:"GcpCloudSQLInstance"`
 	GcpCloudRunService  ResourceType `yaml:"GcpCloudRunService"`
-
-	// Generic holds, by key, each section the file has that no field above names: those of the
-	// resource types a run builds from a cloud driver. A run refuses one shaped for its cloud that no
-	// type reads (CheckCloudSections).
-	Generic map[string]*ResourceType `yaml:",inline"`
-	// genericDefault is the section of a generic type the file has none for, holding the run's flags.
-	genericDefault ResourceType
 }
-
-// Section is the config section of the generic resource type whose key is key.
-func (c Config) Section(key string) ResourceType {
-	if s, ok := c.Generic[key]; ok {
-		return *s
-	}
-	return c.genericDefault
-}
-
-// SectionCloud is the cloud a section key that no field of Config names is shaped for, as
-// clouddriver.Type.Names writes a generic resource type's key: gcp for a key that starts with Gcp, as
-// GcpComputeDisk; azure for one that starts with Azure, as Azure's own section does; aws for any
-// other key of letters and digits that starts with a capital, as EC2ClientVpnEndpoint; and "" for any
-// other key, which no cloud's run can read.
-func SectionCloud(key string) string {
-	switch {
-	case strings.HasPrefix(key, "Gcp"):
-		return "gcp"
-	case strings.HasPrefix(key, "Azure"):
-		return "azure"
-	case awsSectionKey.MatchString(key):
-		return "aws"
-	}
-	return ""
-}
-
-var awsSectionKey = regexp.MustCompile(`^[A-Z][A-Za-z0-9]*$`)
-
-// CheckCloudSections fails when the file has a section that no field of Config holds, that is shaped
-// for one of clouds, as SectionCloud says, and that none of generic, the keys of the run's generic
-// resource types, names, as a misspelled key is. A run names its own cloud, and leaves a section shaped
-// for another to that cloud's run, so one file can hold the generic sections of every cloud.
-func (c Config) CheckCloudSections(clouds []string, generic []string) error {
-	var unread []string
-	for key := range c.Generic {
-		if slices.Contains(clouds, SectionCloud(key)) && !slices.Contains(generic, key) {
-			unread = append(unread, key)
-		}
-	}
-	if len(unread) == 0 {
-		return nil
-	}
-	slices.Sort(unread)
-	return fmt.Errorf("the config has sections no resource type in this run reads: %s", strings.Join(unread, ", "))
-}
-
-// fieldKeys holds the key of each section a field of Config names.
-var fieldKeys = sync.OnceValue(func() map[string]bool {
-	keys := map[string]bool{}
-	t := reflect.TypeFor[Config]()
-	for i := range t.NumField() {
-		if key, _, _ := strings.Cut(t.Field(i).Tag.Get("yaml"), ","); key != "" {
-			keys[key] = true
-		}
-	}
-	return keys
-})
-
-// IsField reports whether key names a section a field of Config holds, which a generic resource
-// type's key must not, or the type would never read its own section.
-func IsField(key string) bool { return fieldKeys()[key] }
 
 // allResourceTypes returns pointers to the embedded ResourceType for every
 // resource field in Config. This replaces the old reflection-based approach
 // with a type-safe enumeration. If you add a new field to Config, add it here
 // too — TestAllResourceTypesComplete will catch any omission.
-// It ends with the generic sections, so a run's flags reach the generic resource types too.
 func (c *Config) allResourceTypes() []*ResourceType {
-	all := []*ResourceType{
+	return []*ResourceType{
 		&c.ACM,
 		&c.ACMPCA,
 		&c.AMI,
@@ -390,11 +317,6 @@ func (c *Config) allResourceTypes() []*ResourceType {
 		&c.GcpCloudSQLInstance,
 		&c.GcpCloudRunService,
 	}
-	all = append(all, &c.genericDefault)
-	for _, s := range c.Generic {
-		all = append(all, s)
-	}
-	return all
 }
 
 // allEC2ResourceTypes returns pointers to the EC2ResourceType fields in Config.
@@ -536,9 +458,7 @@ func (expression *Expression) UnmarshalText(data []byte) error {
 	return nil
 }
 
-// GetConfig - Unmarshall the config file and parse it into a config object. A section no field names
-// goes to Generic, which each cloud's run checks against its resource types once it knows them; one
-// whose key no cloud's generic types can have fails here.
+// GetConfig - Unmarshall the config file and parse it into a config object.
 func GetConfig(filePath string) (*Config, error) {
 	var configObj Config
 
@@ -555,22 +475,6 @@ func GetConfig(filePath string) (*Config, error) {
 	err = yaml.UnmarshalStrict(yamlFile, &configObj)
 	if err != nil {
 		return nil, err
-	}
-
-	// A section written with no value, as "EC2ClientVpnEndpoint:", loads as nil; it is an empty one.
-	var unknown []string
-	for key, s := range configObj.Generic {
-		if s == nil {
-			configObj.Generic[key] = &ResourceType{}
-		}
-		if SectionCloud(key) == "" {
-			unknown = append(unknown, key)
-		}
-	}
-	// A key no generic resource type can have is misspelled whichever cloud runs.
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		return nil, fmt.Errorf("the config has sections no resource type reads: %s", strings.Join(unknown, ", "))
 	}
 
 	return &configObj, nil
