@@ -17,10 +17,11 @@ import (
 // and config file overrides.
 func gcpNuke(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("gcp")()
+	defer useDrivers(c, true)()
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
-		return handleListGcpResourceTypes(c)
+		return handleListGcpResourceTypes()
 	}
 
 	// Parse and set log level
@@ -69,10 +70,11 @@ func gcpNuke(c *cli.Context) error {
 // It lists resources that would be deleted without actually deleting them.
 func gcpInspect(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("gcp-inspect")()
+	defer useDrivers(c, false)()
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
-		return handleListGcpResourceTypes(c)
+		return handleListGcpResourceTypes()
 	}
 
 	// Parse and set log level
@@ -186,14 +188,9 @@ func handleGetGcpResourcesWithFormat(c *cli.Context, configObj config.Config, qu
 	return accountResources, nil
 }
 
-// handleListGcpResourceTypes displays all available GCP resource types that can be targeted: with a
-// cloud driver, the generic types it gives the --project-id project too, which the command requires.
-func handleListGcpResourceTypes(c *cli.Context) error {
-	resourceTypes, err := gcp.ListResourceTypesIn(c.String(FlagProjectID))
-	if err != nil {
-		return err
-	}
-	return printResourceTypes("GCP Resource Types", resourceTypes)
+// handleListGcpResourceTypes displays all available GCP resource types that can be targeted.
+func handleListGcpResourceTypes() error {
+	return printResourceTypes("GCP Resource Types", gcp.ListResourceTypes())
 }
 
 // setupGcpReporting creates a collector and appropriate renderer for GCP operations.

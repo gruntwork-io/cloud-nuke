@@ -40,11 +40,6 @@ func IsNukeable(resourceType string, resourceTypes []string, excludeResourceType
 
 // GetAllResources lists all Azure resources that can be deleted.
 func GetAllResources(ctx context.Context, query *Query, configObj config.Config, collector *reporting.Collector) (*AzureSubscriptionResources, error) {
-	// Azure has no generic resource types, so a section shaped for Azure that no field names reads
-	// nowhere. One shaped for AWS or GCP is that cloud's run's to check.
-	if err := configObj.CheckCloudSections([]string{"azure"}, nil); err != nil {
-		return nil, err
-	}
 	configObj.AddExcludeAfterTime(query.ExcludeAfter)
 	configObj.AddIncludeAfterTime(query.IncludeAfter)
 	configObj.AddTimeout(query.Timeout)

@@ -166,75 +166,14 @@ func TestConfig_Garbage(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A section no field names loads, since a run may build a resource type that reads it from a cloud
-// driver, and the run refuses it when none of its types does.
 func TestConfig_UnknownField(t *testing.T) {
 	content := []byte("S3:\n  include:\n    names_regex:\n      - \".*\"\nBogusKey:\n  include:\n    names_regex:\n      - \".*\"\n")
 	tmpFile := filepath.Join(t.TempDir(), "unknown.yaml")
 	require.NoError(t, os.WriteFile(tmpFile, content, 0644))
 
-	c, err := GetConfig(tmpFile)
-	require.NoError(t, err)
-	err = c.CheckCloudSections([]string{"aws"}, []string{"EC2ClientVpnEndpoint"})
-	require.ErrorContains(t, err, "BogusKey")
-	require.NoError(t, c.CheckCloudSections([]string{"aws"}, []string{"BogusKey"}))
-	require.Equal(t, ".*", c.Section("BogusKey").IncludeRule.NamesRegExp[0].RE.String())
-}
-
-// A key no cloud's generic types can have is misspelled whichever cloud runs, so it fails at load, as
-// every unknown key did before generic types.
-func TestConfig_AKeyOfNoCloudsShapeFailsAtLoad(t *testing.T) {
-	for _, key := range []string{"s3", "bogus_key", "Compute-Instance"} {
-		tmpFile := filepath.Join(t.TempDir(), "shapeless.yaml")
-		require.NoError(t, os.WriteFile(tmpFile, []byte("S3: {}\n"+key+": {}\n"), 0644))
-		_, err := GetConfig(tmpFile)
-		require.ErrorContains(t, err, key)
-	}
-}
-
-// Each cloud's run refuses only an unknown section of its own shape, so one file holds both clouds'
-// generic sections, and an Azure run reads neither.
-func TestConfig_EachCloudChecksOnlyItsOwnSections(t *testing.T) {
-	c := Config{Generic: map[string]*ResourceType{"EC2ClientVpnEndpoint": {}, "GcpComputeDisk": {}}}
-	require.NoError(t, c.CheckCloudSections([]string{"aws"}, []string{"EC2ClientVpnEndpoint"}))
-	require.NoError(t, c.CheckCloudSections([]string{"gcp"}, []string{"GcpComputeDisk"}))
-	require.NoError(t, c.CheckCloudSections([]string{"azure"}, nil))
-
-	err := c.CheckCloudSections([]string{"aws"}, nil)
-	require.ErrorContains(t, err, "EC2ClientVpnEndpoint")
-	require.NotContains(t, err.Error(), "GcpComputeDisk")
-	err = c.CheckCloudSections([]string{"gcp"}, nil)
-	require.ErrorContains(t, err, "GcpComputeDisk")
-	require.NotContains(t, err.Error(), "EC2ClientVpnEndpoint")
-	require.ErrorContains(t, Config{Generic: map[string]*ResourceType{"AzureResourceGrop": {}}}.CheckCloudSections([]string{"azure"}, nil), "AzureResourceGrop")
-}
-
-// A generic section still holds only the fields any section has, so a misspelled field fails at load.
-func TestConfig_GenericSectionFieldsAreStrict(t *testing.T) {
-	tmpFile := filepath.Join(t.TempDir(), "typo.yaml")
-	require.NoError(t, os.WriteFile(tmpFile, []byte("EC2ClientVpnEndpoint:\n  include:\n    name_regex:\n      - \".*\"\n"), 0644))
 	_, err := GetConfig(tmpFile)
-	require.ErrorContains(t, err, "name_regex")
-}
-
-// The run's flags reach a generic type whether or not the file has its section.
-func TestConfig_FlagsReachGenericSections(t *testing.T) {
-	c := Config{Generic: map[string]*ResourceType{"EC2ClientVpnEndpoint": {Timeout: "1m"}}}
-	cutoff := time.Now()
-	c.AddExcludeAfterTime(&cutoff)
-	c.AddIncludeTags(map[string]Expression{"team": {RE: *regexp.MustCompile("^a$")}})
-	for _, key := range []string{"EC2ClientVpnEndpoint", "GcpComputeDisk"} {
-		require.Equal(t, &cutoff, c.Section(key).ExcludeRule.TimeAfter, key)
-		require.Contains(t, c.Section(key).IncludeRule.Tags, "team", key)
-	}
-	require.Equal(t, "1m", c.Section("EC2ClientVpnEndpoint").Timeout)
-}
-
-func TestConfig_IsField(t *testing.T) {
-	require.True(t, IsField("S3"))
-	require.True(t, IsField("GcpPubSubTopic"))
-	require.False(t, IsField("EC2ClientVpnEndpoint"))
-	require.False(t, IsField(""))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "BogusKey")
 }
 
 func TestConfig_Malformed(t *testing.T) {
@@ -1029,10 +968,6 @@ func TestAllResourceTypesComplete(t *testing.T) {
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Field(i)
 		fieldName := v.Type().Field(i).Name
-		// The generic sections are not fields of a resource type of cloud-nuke's own.
-		if fieldName == "Generic" || fieldName == "genericDefault" {
-			continue
-		}
 
 		// Find the embedded ResourceType within this field
 		var rtPtr uintptr
@@ -1069,10 +1004,6 @@ func TestAllEC2ResourceTypesComplete(t *testing.T) {
 	for i := 0; i < v.NumField(); i++ {
 		field := v.Field(i)
 		fieldName := v.Type().Field(i).Name
-		// The generic sections are not fields of a resource type of cloud-nuke's own.
-		if fieldName == "Generic" || fieldName == "genericDefault" {
-			continue
-		}
 		if field.Type() != ec2Type {
 			continue
 		}
@@ -1104,17 +1035,4 @@ func TestShouldIncludeBasedOnTag_NilTagsSafety(t *testing.T) {
 	// When no include tag filters specified, resource without tag support should be included
 	r2 := ResourceType{}
 	assert.True(t, r2.ShouldIncludeBasedOnTag(nil))
-}
-
-// A section written with no value loads as an empty one, so the run's flags and its type read it.
-func TestConfig_ASectionWithNoValueLoadsEmpty(t *testing.T) {
-	tmpFile := filepath.Join(t.TempDir(), "empty.yaml")
-	require.NoError(t, os.WriteFile(tmpFile, []byte("EC2ClientVpnEndpoint:\nGcpComputeDisk: null\n"), 0644))
-	c, err := GetConfig(tmpFile)
-	require.NoError(t, err)
-	timeout := time.Minute
-	c.AddTimeout(&timeout)
-	for _, key := range []string{"EC2ClientVpnEndpoint", "GcpComputeDisk"} {
-		require.Equal(t, "1m0s", c.Section(key).Timeout, key)
-	}
 }

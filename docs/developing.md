@@ -42,6 +42,8 @@ CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --reg
 
 A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently. [Adding or Moving a Type](#adding-or-moving-a-type) lists every option. A type whose own code filters on tags keeps that code when the driver reports no tags for its driver type, as the driver does for EventBridge schedules and Macie sessions, since through the driver no tag, `cloud-nuke-excluded` among them, could keep one of its resources; a debug line says so. `tagsOf` in the registry names the types whose code filters on no tags of their own, which move all the same.
 
+A command starts the driver with only what it needs: reading, and updating to stamp a first-seen tag, for `inspect-aws`, `inspect-gcp` and a run with `--dry-run`, which may only read under `--exclude-first-seen`; and deleting and turning off protections too only for a run that deletes. The command stops the driver before it exits.
+
 A delete the driver says something still depends on warns, a throttled one pauses the run, and any other failure keeps AWS's error code, so a service control policy's deny warns or fails as it does through cloud-nuke's own code. Some results still differ:
 
 - A type whose tags cloud-nuke's own code never reads, such as an SES configuration set, honors its tags, including `cloud-nuke-excluded`.
@@ -79,6 +81,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 `CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
 - A location the driver cannot read is warned of and the others are listed, and the type fails only when the driver can read none of the locations `--region` keeps. cloud-nuke's own code does this only for Cloud Run services and Artifact Registry repositories, and fails the other types.
+- A location the driver cannot list the type in, such as one an organization policy forbids the project, or one where the type's API is off while another location was read, is warned of, and any resources there are left alone. A location where Google does not offer the type is not. cloud-nuke's own code lists every location in one call and never says which it missed.
+- With the Compute Engine API off, the driver cannot learn the project's regions and zones. `compute-instance` then fails as cloud-nuke's own code does when its API is off: a run skips it, and one whose `--resource-type` names it reports the error, with or without `--region`. A type whose own API lists its locations is still listed in each of them. A type whose API lists none is listed in the locations the driver knows of, and the run warns once that any elsewhere are left alone, whatever `--region` names.
 - A Cloud Run service already being deleted is left out.
 - A Compute Engine VM that a managed instance group owns is left out, where cloud-nuke's own code deletes it and the group makes it again.
 
@@ -146,7 +150,7 @@ To prove a move, in a sandbox account:
 
 Where the two differ, add the option that matches cloud-nuke's own code, or write the difference in the list of result differences above. A type that no run has deleted through the driver stays on cloud-nuke's own code. App Runner services and S3 Object Lambda access points are the exception: AWS has closed both to new customers, so no test resource can be made. Their lists were compared, and a delete of a missing one through the driver answered already gone, but no run has deleted one.
 
-A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_registry.go): wrap it in `resources.DriverBacked(resource, driverType, options...)` from `gcp/resources`, with these options, and take its driver type out of `nativeDriverTypes` there. To prove the move, compare `inspect-gcp --project-id my-project --resource-type cloud-run-service` with and without `CLOUD_NUKE_DRIVER_GCP`, as the steps above do for AWS.
+A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_registry.go): wrap it in `resources.DriverBacked(resource, driverType, options...)` from `gcp/resources`, with these options. To prove the move, compare `inspect-gcp --project-id my-project --resource-type cloud-run-service` with and without `CLOUD_NUKE_DRIVER_GCP`, as the steps above do for AWS.
 
 | GCP option | What it does | Example |
 |---|---|---|

@@ -40,17 +40,10 @@ func (p *provider) Prepare(ctx context.Context, target resource.Target) (context
 		ExcludeLocations: p.excludeLocations,
 	}
 
-	generic, err := genericResources(cfg)
-	if err != nil {
-		return nil, nil, err
-	}
 	registered := GetAndInitRegisteredResources(cfg)
-	nukeable := make([]resource.NukeableResource, 0, len(registered)+len(generic))
+	nukeable := make([]resource.NukeableResource, len(registered))
 	for i := range registered {
-		nukeable = append(nukeable, *registered[i])
-	}
-	for _, r := range generic {
-		nukeable = append(nukeable, r)
+		nukeable[i] = *registered[i]
 	}
 	return ctx, nukeable, nil
 }

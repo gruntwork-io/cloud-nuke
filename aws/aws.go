@@ -19,11 +19,6 @@ func GetAllResources(c context.Context, query *Query, configObj config.Config, c
 	if _, err := driverTypes(); err != nil {
 		return nil, err
 	}
-	// A section of AWS's shape that no type reads is misspelled; one shaped for another cloud is left
-	// to that cloud's run.
-	if err := configObj.CheckCloudSections([]string{"aws"}, nil); err != nil {
-		return nil, err
-	}
 	configObj.AddExcludeAfterTime(query.ExcludeAfter)
 	configObj.AddIncludeAfterTime(query.IncludeAfter)
 	configObj.AddIncludeTags(query.IncludeTags)

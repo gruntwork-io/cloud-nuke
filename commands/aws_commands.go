@@ -16,6 +16,7 @@ import (
 // It supports resource filtering, time-based filtering, and config file overrides.
 func awsNuke(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("aws")()
+	defer useDrivers(c, true)()
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
@@ -55,6 +56,7 @@ func awsNuke(c *cli.Context) error {
 // This is a specialized version of awsNuke that targets only default resources.
 func awsDefaults(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("aws-defaults")()
+	defer useDrivers(c, true)()
 
 	// Parse and set log level
 	if err := parseLogLevel(c); err != nil {
@@ -91,6 +93,7 @@ func awsDefaults(c *cli.Context) error {
 // It lists resources that would be deleted without actually deleting them.
 func awsInspect(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("aws-inspect")()
+	defer useDrivers(c, false)()
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {

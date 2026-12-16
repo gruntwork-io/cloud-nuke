@@ -41,6 +41,10 @@ const (
 	// timeoutsEnv names a file the stand-in appends each delete call's timeoutSeconds to, 0 for none,
 	// one call per line.
 	timeoutsEnv = "CLOUDDRIVERTEST_TIMEOUTS"
+	// scopesEnv holds the target's scopes the stand-in's scopes method lists, as JSON.
+	scopesEnv = "CLOUDDRIVERTEST_SCOPES"
+	// stoppedEnv names a file the stand-in appends a line to when its input closes.
+	stoppedEnv = "CLOUDDRIVERTEST_STOPPED"
 )
 
 // drop is a reference the stand-in stops reporting: Holder's to Referenced, once it deletes Deleted.
@@ -82,6 +86,26 @@ func DeleteTimeouts(t *testing.T) []int {
 		out = append(out, n)
 	}
 	return out
+}
+
+// UseScopes has the stand-in Use started list scopes as the target's, as the driver's scopes method
+// does: on Google Cloud, global and the regions and zones Compute Engine lists, or global alone with
+// the Compute Engine API off. Without it, the stand-in lists global and the scope of each resource it
+// holds and each scope DisableScopes names, but other.
+func UseScopes(t *testing.T, scopes ...string) {
+	t.Helper()
+	raw, err := json.Marshal(scopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(scopesEnv, string(raw))
+}
+
+// Stopped returns how many of the stand-ins started in the test stopped because their input closed.
+func Stopped(t *testing.T) int {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(stoppedEnv))
+	return len(strings.Fields(string(b)))
 }
 
 // DisableScopes has the stand-in Use started report each scope in reasons as disabled, for its reason,
@@ -174,6 +198,7 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	t.Setenv(callsEnv, filepath.Join(t.TempDir(), "calls"))
 	t.Setenv(listsEnv, filepath.Join(t.TempDir(), "lists"))
 	t.Setenv(timeoutsEnv, filepath.Join(t.TempDir(), "timeouts"))
+	t.Setenv(stoppedEnv, filepath.Join(t.TempDir(), "stopped"))
 	t.Setenv(cloudEnv, cloud)
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
@@ -208,6 +233,21 @@ func serve(resources []clouddriver.Resource) {
 		switch req.Method {
 		case "configure":
 			answer(map[string]any{"cloud": os.Getenv(cloudEnv)})
+		case "scopes":
+			var names []string
+			if json.Unmarshal([]byte(os.Getenv(scopesEnv)), &names) != nil {
+				names = []string{"global"}
+				for _, sc := range scopesOf(json.RawMessage(`"all"`), resources, disabled) {
+					if sc != "global" && sc != "other" {
+						names = append(names, sc)
+					}
+				}
+			}
+			scopes := []any{}
+			for _, sc := range names {
+				scopes = append(scopes, map[string]any{"scope": sc, "status": "ok"})
+			}
+			answer(map[string]any{"scopes": scopes})
 		case "types":
 			var types []clouddriver.Type
 			_ = json.Unmarshal([]byte(os.Getenv(typesEnv)), &types)
@@ -402,6 +442,10 @@ func serve(resources []clouddriver.Resource) {
 		default:
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unknown method " + req.Method}})
 		}
+	}
+	if f, err := os.OpenFile(os.Getenv(stoppedEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.WriteString("stopped\n")
+		_ = f.Close()
 	}
 }
 

@@ -326,18 +326,5 @@ func DriverBacked(r GcpResource, driverType string, opts ...DriverBackedOption) 
 	}
 	// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
 	batch := min(r.MaxBatchSize(), 100)
-	return &driverResource{
-		GcpResourceAdapter: throughDriver(r.ResourceName(), batch, r.GetAndSetResourceConfig, scope, driverType, o),
-		covers:             []string{driverType},
-	}
+	return throughDriver(r.ResourceName(), batch, r.GetAndSetResourceConfig, scope, driverType, o)
 }
-
-// driverResource is a resource type DriverBacked made, with the driver types it lists and deletes.
-type driverResource struct {
-	*GcpResourceAdapter[*clouddriver.Client]
-	covers []string
-}
-
-// DriverTypes are the driver types the resource type lists and deletes, which no generic resource
-// type takes as well.
-func (d *driverResource) DriverTypes() []string { return d.covers }
