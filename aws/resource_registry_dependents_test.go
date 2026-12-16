@@ -18,6 +18,7 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
 	"github.com/gruntwork-io/cloud-nuke/config"
+	"github.com/gruntwork-io/cloud-nuke/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -468,4 +469,40 @@ func TestAKeyPairWhoseParameterTheRunKeepsIsLeftOut(t *testing.T) {
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{"key-1", "key-4"}, ids)
+}
+
+// What AWS refuses cloud-nuke's own delete of, and the driver's delete would first detach, is not sent
+// to the driver: a cluster still in a global database, which rds-global-cluster-membership detaches
+// first, a global database that still has a member cluster in any region, and an Elastic IP still
+// associated with an instance. Each fails with the error AWS gives cloud-nuke's own delete, which
+// warns for a cluster and fails the others.
+func TestWhatTheDriversDeleteWouldDetachFirstIsNotSent(t *testing.T) {
+	const cluster, global, eip = "AWS::RDS::DBCluster", "AWS::RDS::GlobalCluster", "AWS::EC2::EIP"
+	member := clouddriver.Resource{ID: "aws/" + cluster + "/us-east-1/db-1", Type: cluster, Scope: "us-east-1", Deletable: true, Tags: map[string]string{},
+		Properties: props(map[string]any{"DBClusterIdentifier": "db-1", "GlobalClusterIdentifier": "g-1"})}
+	remote := member
+	remote.ID, remote.Scope = "aws/"+cluster+"/eu-west-1/db-2", "eu-west-1"
+	for name, c := range map[string]struct {
+		fixtures []clouddriver.Resource
+		code     string
+		warns    bool
+	}{
+		"rds-cluster": {[]clouddriver.Resource{member}, "InvalidDBClusterStateFault", true},
+		"rds-global-cluster": {[]clouddriver.Resource{remote, {ID: "aws/" + global + "/global/g-1", Type: global, Scope: "global", Deletable: true, Tags: map[string]string{},
+			Properties: props(map[string]any{"GlobalClusterIdentifier": "g-1"})}}, "InvalidGlobalClusterStateFault", false},
+		"eip": {[]clouddriver.Resource{{ID: "aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1", Type: eip, Scope: "us-east-1", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))},
+			Properties: props(map[string]any{"AllocationId": "eipalloc-1", "InstanceId": "i-1"})}}, "InvalidIPAddress.InUse", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := registered(t, name, c.fixtures)
+			ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+			require.NoError(t, err)
+			require.Len(t, ids, 1, "it is listed, as cloud-nuke's own code lists it")
+			results, _ := r.Nuke(context.Background(), ids)
+			require.Len(t, results, 1)
+			require.ErrorContains(t, results[0].Error, c.code)
+			require.Equal(t, c.warns, util.IsWarningError(results[0].Error))
+			require.Empty(t, clouddrivertest.DeleteCalls(t))
+		})
+	}
 }
