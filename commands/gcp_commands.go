@@ -17,6 +17,7 @@ import (
 // and config file overrides.
 func gcpNuke(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("gcp")()
+	defer useDrivers(c, true)()
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
@@ -69,6 +70,7 @@ func gcpNuke(c *cli.Context) error {
 // It lists resources that would be deleted without actually deleting them.
 func gcpInspect(c *cli.Context) error {
 	defer telemetry.TrackCommandLifecycle("gcp-inspect")()
+	defer useDrivers(c, false)()
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
