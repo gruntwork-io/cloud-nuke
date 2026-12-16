@@ -151,8 +151,8 @@ func (e *Error) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 var retried = []string{"throttled", "internal", "timedOut", "cancelled", "conflict"}
 
 // lasting says whether a configure failure will fail again: the driver answered it with a kind
-// another try does not change. A driver that exited, or a configure that ran out of time, may work
-// on another try.
+// another try does not change. A driver that exited, or a call its caller gave up on, may work on
+// another try.
 func lasting(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && !slices.Contains(retried, e.Kind)
@@ -235,7 +235,8 @@ func (e *exitedError) Error() string {
 const stderrLines = 20
 
 // handshakeTimeout bounds how long Open waits for a driver to answer configure, so one that never
-// answers cannot hold Open forever.
+// answers cannot hold Open forever. One that does not answer in time fails every later Open of it, or
+// each would wait as long again.
 var handshakeTimeout = 2 * time.Minute
 
 // stopTimeout bounds how long Close waits for a driver's running calls to finish before it kills the
@@ -281,10 +282,11 @@ func Allow(levels ...string) {
 
 // Open returns the driver at path configured for target, starting it on first use, or again once
 // it has exited or was closed. A run shares one process per cloud and target across every region and
-// type. A driver that cannot start, or whose configure fails in a way another try does not change,
-// such as accessDenied, fails every Open of it for the rest of the run; one that exits, runs out of
-// time or answers a kind such as throttled is started again by the next Open. Open holds no lock while
-// it waits for a driver, so one that is slow to start or stop holds up no other target.
+// type. A driver that cannot start, does not answer configure within handshakeTimeout, or whose
+// configure fails in a way another try does not change, such as accessDenied, fails every Open of it
+// for the rest of the run; one that exits, answers a kind such as throttled, or whose caller gave up
+// is started again by the next Open. Open holds no lock while it waits for a driver, so one that is
+// slow to start or stop holds up no other target.
 func Open(ctx context.Context, path, target string) (*Client, error) {
 	key := path + "\x00" + target
 	for {
@@ -331,7 +333,8 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 }
 
 // dial starts the driver at path and configures it for target at levels. It reports whether a failure
-// will last: a driver that cannot start, or whose configure fails in a way another try does not change.
+// will last: a driver that cannot start, that does not answer configure in time, or whose configure
+// fails in a way another try does not change.
 func dial(ctx context.Context, path, target string, levels []string) (*Client, bool, error) {
 	d, err := start(path)
 	if err != nil {
@@ -345,6 +348,11 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 	}
 	if err := d.call(handshake, "configure", params, &configured); err != nil {
 		d.stop(refusedStopTimeout)
+		// Only the handshake's own deadline, not the caller's, says the driver never answered.
+		stalled := ctx.Err() == nil && errors.Is(handshake.Err(), context.DeadlineExceeded)
+		if stalled {
+			err = fmt.Errorf("it did not answer within %s: %w", handshakeTimeout, err)
+		}
 		err = fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
 		// What the driver wrote to standard error, or an exit that was not clean, may say why.
 		var exited *exitedError
@@ -355,7 +363,7 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 			}
 			d.mu.Unlock()
 		}
-		return nil, lasting(err), err
+		return nil, stalled || lasting(err), err
 	}
 	d.cloud = configured.Cloud
 	return d, false, nil

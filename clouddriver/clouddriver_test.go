@@ -427,15 +427,28 @@ func TestOpenTriesAgainAfterItsCallerGaveUp(t *testing.T) {
 	require.NotNil(t, d)
 }
 
-// Open gives up on a driver that never answers configure, and the next Open tries again.
+// Open gives up on a driver that never answers configure, and every later Open of it fails at once
+// rather than wait as long again, as each of a run's types would. One whose caller ran out of time
+// first is tried again.
 func TestOpenGivesUpOnADriverThatNeverAnswersConfigure(t *testing.T) {
 	defer func(timeout time.Duration) { handshakeTimeout = timeout }(handshakeTimeout)
 	handshakeTimeout = 100 * time.Millisecond
 	path := useDriver(t, "stall")
 	_, err := openWithin(t, context.Background(), path, t.Name())
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "did not answer within 100ms")
 	useDriver(t, "answer")
-	_, err = openWithin(t, context.Background(), path, t.Name())
+	_, again := openWithin(t, context.Background(), path, t.Name())
+	require.Equal(t, err, again)
+
+	handshakeTimeout = time.Minute
+	useDriver(t, "stall")
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = openWithin(t, ctx, path, t.Name()+"/caller")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	useDriver(t, "answer")
+	_, err = openWithin(t, context.Background(), path, t.Name()+"/caller")
 	require.NoError(t, err)
 }
 
