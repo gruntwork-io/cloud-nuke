@@ -7,19 +7,35 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/resource"
 	"github.com/gruntwork-io/cloud-nuke/util"
+	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/require"
 )
 
 // driverEnv makes the test binary a stand-in driver that answers as its value says: "answer"
-// answers every request, deleting each ID a delete names; "stall" answers none; "exit" answers the
-// first request and exits. This package's tests cannot use clouddrivertest's stand-in, which imports
-// this package.
+// answers every request, deleting each ID a delete names unless it ends in /refused, which fails with
+// dependencyViolation; "stall" answers none; "exit" answers the first request and exits; "crash"
+// writes 25 lines to standard error and exits with status 3 at the first request, and "crash-later"
+// at the first after configure; "linger" answers every request but does not exit when its input
+// closes; "refuse:<kind>" fails configure with that kind. This package's tests cannot use clouddrivertest's stand-in, which
+// imports this package.
 const driverEnv = "CLOUDDRIVER_TEST_DRIVER"
+
+const (
+	// cloudEnv is the cloud the stand-in's configure says it serves.
+	cloudEnv = "CLOUDDRIVER_TEST_CLOUD"
+	// listEnv holds the lines the stand-in writes for a list, one a line, with $ID for the list's
+	// request ID.
+	listEnv = "CLOUDDRIVER_TEST_LIST"
+	// stderrEnv holds lines the stand-in writes to standard error when it is configured.
+	stderrEnv = "CLOUDDRIVER_TEST_STDERR"
+)
 
 func TestMain(m *testing.M) {
 	if mode, ok := os.LookupEnv(driverEnv); ok {
@@ -31,25 +47,55 @@ func TestMain(m *testing.M) {
 
 func serve(mode string) {
 	in := bufio.NewScanner(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
 	for in.Scan() {
 		if mode == "stall" {
 			continue
 		}
+		if mode == "crash" || mode == "crash-later" && !strings.Contains(in.Text(), `"configure"`) {
+			for i := 1; i <= 25; i++ {
+				fmt.Fprintf(os.Stderr, "log-%02d\n", i)
+			}
+			os.Exit(3)
+		}
 		var req struct {
-			ID     int `json:"id"`
+			ID     int    `json:"id"`
+			Method string `json:"method"`
 			Params struct {
 				IDs []string `json:"ids"`
 			} `json:"params"`
 		}
 		_ = json.Unmarshal(in.Bytes(), &req)
-		results := []DeleteResult{}
-		for _, id := range req.Params.IDs {
-			results = append(results, DeleteResult{ID: id, Status: "deleted"})
+		switch {
+		case req.Method == "configure" && strings.HasPrefix(mode, "refuse:"):
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "refused", "data": map[string]any{"kind": strings.TrimPrefix(mode, "refuse:")}}})
+			continue
+		case req.Method == "configure":
+			if lines := os.Getenv(stderrEnv); lines != "" {
+				fmt.Fprintln(os.Stderr, lines)
+			}
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"cloud": os.Getenv(cloudEnv)}})
+		case req.Method == "list":
+			for _, line := range strings.Split(os.Getenv(listEnv), "\n") {
+				fmt.Println(strings.ReplaceAll(line, "$ID", strconv.Itoa(req.ID)))
+			}
+		default:
+			results := []map[string]any{}
+			for _, id := range req.Params.IDs {
+				if strings.HasSuffix(id, "/refused") {
+					results = append(results, map[string]any{"id": id, "status": "error", "error": map[string]any{"kind": "dependencyViolation", "message": "in use", "cloudCode": "resourceInUseByAnotherResource"}})
+					continue
+				}
+				results = append(results, map[string]any{"id": id, "status": "deleted"})
+			}
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"results": results}})
 		}
-		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"results": results}})
 		if mode == "exit" {
 			return
 		}
+	}
+	if mode == "linger" {
+		time.Sleep(time.Minute)
 	}
 }
 
@@ -81,17 +127,184 @@ func openWithin(t *testing.T, ctx context.Context, path, target string) (*Client
 }
 
 func TestADriverErrorReadsAsTheAWSErrorCloudNukesChecksKnow(t *testing.T) {
-	require.True(t, util.IsWarningError(&Error{Kind: "dependencyViolation", Message: "the group is in use"}))
-	require.True(t, util.IsThrottlingError(&Error{Kind: "throttled", Message: "rate exceeded"}))
+	require.True(t, util.IsWarningError(&Error{Kind: "dependencyViolation", Message: "the group is in use", cloud: "aws"}))
+	require.True(t, util.IsThrottlingError(&Error{Kind: "throttled", Message: "rate exceeded", cloud: "aws"}))
 	// A service control policy's deny warns only under the code cloud-nuke's own code warns for, as a
 	// config recorder's delete does there and an RDS group's does not.
 	scp := "with an explicit deny in a service control policy"
-	require.True(t, util.IsWarningError(&Error{Kind: "accessDenied", CloudCode: "AccessDeniedException", Message: scp}))
-	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", CloudCode: "AccessDenied", Message: scp}))
-	require.Equal(t, "ResourceConflict", (&Error{Kind: "conflict", CloudCode: "ResourceConflict"}).ErrorCode(), "the cloud's own code where the kind has none")
-	require.False(t, util.IsWarningError(&Error{Kind: "conflict", CloudCode: "ResourceConflict"}))
-	require.False(t, util.IsWarningError(&Error{Kind: "notDeletable", Message: "its termination protection is on"}))
-	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", Message: "not authorized"}))
+	require.True(t, util.IsWarningError(&Error{Kind: "accessDenied", CloudCode: "AccessDeniedException", Message: scp, cloud: "aws"}))
+	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", CloudCode: "AccessDenied", Message: scp, cloud: "aws"}))
+	require.Equal(t, "ResourceConflict", (&Error{Kind: "conflict", CloudCode: "ResourceConflict", cloud: "aws"}).ErrorCode(), "the cloud's own code where the kind has none")
+	require.False(t, util.IsWarningError(&Error{Kind: "conflict", CloudCode: "ResourceConflict", cloud: "aws"}))
+	require.False(t, util.IsWarningError(&Error{Kind: "notDeletable", Message: "its termination protection is on", cloud: "aws"}))
+	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", Message: "not authorized", cloud: "aws"}))
+}
+
+// A Google Cloud resource that something still uses fails its delete, as cloud-nuke's own GCP code
+// reports it, rather than warn as AWS's DependencyViolation does; a throttle still pauses the run.
+func TestADependencyOnGoogleCloudIsAnError(t *testing.T) {
+	for cloud, warns := range map[string]bool{"aws": true, "gcp": false} {
+		t.Setenv(cloudEnv, cloud)
+		c, err := Open(context.Background(), useDriver(t, "answer"), t.Name()+"/"+cloud)
+		require.NoError(t, err)
+		results, err := c.Delete(context.Background(), []Resource{{ID: "driver/net/refused"}}, false)
+		require.NoError(t, err)
+		require.Len(t, results, 1)
+		require.Equal(t, warns, util.IsWarningError(results[0].Error), cloud)
+	}
+	require.True(t, util.IsThrottlingError(&Error{Kind: "throttled", cloud: "gcp"}))
+}
+
+// A nil *Error, which a driver that breaks the protocol can leave where an error belongs, reads as an
+// error rather than crash the run.
+func TestANilDriverErrorDoesNotCrash(t *testing.T) {
+	var e *Error
+	require.NotPanics(t, func() {
+		require.NotEmpty(t, error(e).Error())
+		wrapped := fmt.Errorf("listing: %w", error(e))
+		require.NotEmpty(t, wrapped.Error())
+		require.False(t, util.IsWarningError(wrapped))
+		require.False(t, util.IsThrottlingError(wrapped))
+	})
+}
+
+// useList has the stand-in answer each list with lines, one a line, with $ID for the list's request ID.
+func useList(t *testing.T, lines ...string) *Client {
+	t.Helper()
+	t.Setenv(listEnv, strings.Join(lines, "\n"))
+	c, err := Open(context.Background(), useDriver(t, "answer"), t.Name())
+	require.NoError(t, err)
+	return c
+}
+
+const item = `{"jsonrpc":"2.0","method":"list.item","params":{"requestId":$ID,"resource":{"id":"driver/vpc-1","nativeId":"vpc-1","type":"AWS::EC2::VPC","scope":"us-east-1","deletable":true}}}`
+
+// A scope the driver did not read always comes with an error, even one the driver sent without the
+// error the protocol asks for, so a caller that reports it does not crash.
+func TestAnUnreadScopeAlwaysHasAnError(t *testing.T) {
+	c := useList(t, `{"jsonrpc":"2.0","id":$ID,"result":{"count":0,"scopes":[{"scope":"us-east-1","status":"unknown"},{"scope":"us-west-2","status":"someday"},{"scope":"eu-west-1","status":"ok"}]}}`)
+	_, unread, err := c.List(context.Background(), "AWS::EC2::VPC", []string{"us-east-1", "us-west-2", "eu-west-1"}, false)
+	require.NoError(t, err)
+	require.Len(t, unread, 2)
+	require.NotNil(t, unread[0].Error)
+	require.Contains(t, unread[0].Error.Error(), "unknown")
+	require.NotNil(t, unread[1].Error)
+	require.Contains(t, fmt.Errorf("listing: %w", unread[1].Error).Error(), "someday")
+}
+
+// A list fails whole when a resource it sent cannot be read, or when fewer or more arrived than the
+// driver says it sent, since it would otherwise look complete.
+func TestAListThatLostAResourceFails(t *testing.T) {
+	for name, lines := range map[string][]string{
+		"undecodable": {strings.Replace(item, `"deletable":true`, `"createdAt":"yesterday"`, 1), `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`},
+		"short":       {item, `{"jsonrpc":"2.0","id":$ID,"result":{"count":2,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`},
+		"not json":    {`{"jsonrpc":"2.0","method":"list.item",`, `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`},
+		"no count":    {item, `{"jsonrpc":"2.0","id":$ID,"result":{"scopes":[{"scope":"us-east-1","status":"ok"}]}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := useList(t, lines...)
+			_, _, err := c.List(context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
+			require.Error(t, err)
+			if name == "undecodable" {
+				require.ErrorContains(t, err, "cannot be read", "says why rather than only that a resource is missing")
+			}
+		})
+	}
+}
+
+// A caller reads a listed resource's type from the client, never from its ID.
+func TestTheClientKnowsTheTypeOfWhatItListed(t *testing.T) {
+	c := useList(t, item, `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`)
+	found, _, err := c.List(context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	typ, ok := c.TypeOf("driver/vpc-1")
+	require.True(t, ok)
+	require.Equal(t, "AWS::EC2::VPC", typ)
+	_, ok = c.TypeOf("driver/never-listed")
+	require.False(t, ok)
+}
+
+// A driver that exits says how, with the last of what it wrote to standard error, and the next Open
+// starts it again.
+func TestADriverThatExitsSaysWhy(t *testing.T) {
+	path := useDriver(t, "crash")
+	_, err := openWithin(t, context.Background(), path, t.Name())
+	require.ErrorContains(t, err, "exit status 3")
+	require.ErrorContains(t, err, "log-25")
+	require.ErrorContains(t, err, "log-06")
+	require.NotContains(t, err.Error(), "log-05", "only the last 20 lines")
+	useDriver(t, "answer")
+	_, err = openWithin(t, context.Background(), path, t.Name())
+	require.NoError(t, err)
+}
+
+// A call to a driver that exits while it runs says how the driver exited, with the last of what it
+// wrote to standard error.
+func TestACallToADriverThatExitsSaysWhy(t *testing.T) {
+	c, err := openWithin(t, context.Background(), useDriver(t, "crash-later"), t.Name())
+	require.NoError(t, err)
+	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, false)
+	require.ErrorContains(t, err, "exit status 3")
+	require.ErrorContains(t, err, "log-25")
+	// So does a call made after.
+	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, false)
+	require.ErrorContains(t, err, "exit status 3")
+}
+
+// A configure the driver refuses for a reason another try does not change fails every later Open; one
+// refused for a reason that may pass is tried again.
+func TestOpenKeepsOnlyALastingConfigureFailure(t *testing.T) {
+	for kind, kept := range map[string]bool{"accessDenied": true, "unsupportedProtocolVersion": true, "throttled": false, "internal": false} {
+		target := t.Name() + "/" + kind
+		path := useDriver(t, "refuse:"+kind)
+		_, err := openWithin(t, context.Background(), path, target)
+		var e *Error
+		require.ErrorAs(t, err, &e)
+		require.Equal(t, kind, e.Kind)
+		useDriver(t, "answer")
+		_, err = openWithin(t, context.Background(), path, target)
+		require.Equal(t, kept, err != nil, kind)
+	}
+}
+
+// What the driver logs as a warning or an error is shown to a person; the rest is debug output.
+func TestTheDriversWarningsAreShown(t *testing.T) {
+	var said bytes.Buffer
+	previous := pterm.Warning.Writer
+	pterm.Warning.Writer = &said
+	t.Cleanup(func() { pterm.Warning.Writer = previous })
+	t.Setenv(stderrEnv, "time=2026-12-16T10:00:00Z level=INFO msg=configured\ntime=2026-12-16T10:00:00Z level=WARN msg=\"the Compute Engine API is not enabled\"")
+	c, err := Open(context.Background(), useDriver(t, "answer"), t.Name())
+	require.NoError(t, err)
+	// Close waits for the driver to exit, so its log has been read.
+	require.NoError(t, c.Close())
+	require.Contains(t, said.String(), "the Compute Engine API is not enabled")
+	require.NotContains(t, said.String(), "msg=configured")
+}
+
+// Close stops the driver: a call made after it fails, and the next Open starts a new driver.
+func TestCloseStopsTheDriver(t *testing.T) {
+	path := useDriver(t, "answer")
+	c, err := Open(context.Background(), path, t.Name())
+	require.NoError(t, err)
+	require.NoError(t, c.Close())
+	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, false)
+	require.ErrorIs(t, err, errClosed)
+	again, err := Open(context.Background(), path, t.Name())
+	require.NoError(t, err)
+	require.NotSame(t, c, again)
+	require.NoError(t, CloseAll())
+	require.False(t, again.running())
+}
+
+// Close kills a driver that does not exit in time once its input closes, and says so.
+func TestCloseKillsADriverThatDoesNotStop(t *testing.T) {
+	defer func(timeout time.Duration) { stopTimeout = timeout }(stopTimeout)
+	stopTimeout = 100 * time.Millisecond
+	c, err := Open(context.Background(), useDriver(t, "linger"), t.Name())
+	require.NoError(t, err)
+	require.ErrorContains(t, c.Close(), "killed")
 }
 
 // A scope status the client does not know is read as unknown, so a list never looks complete because
@@ -179,7 +392,7 @@ func (nopCloser) Close() error { return nil }
 // driver never acts on a delete no one waits for.
 func TestARequestCancelledWhileWaitingToWriteIsNotSent(t *testing.T) {
 	var sent bytes.Buffer
-	d := &Client{in: nopCloser{&sent}, pending: map[int]chan response{}, items: map[int][]Resource{}}
+	d := newClient(nopCloser{&sent})
 	ctx, cancel := context.WithCancel(context.Background())
 	d.writing.Lock()
 	done := make(chan error, 1)

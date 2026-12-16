@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -103,30 +104,58 @@ type Error struct {
 	Kind      string `json:"kind"`
 	Message   string `json:"message"`
 	CloudCode string `json:"cloudCode"`
+	// cloud is the cloud of the driver that answered it, aws or gcp, which ErrorCode reads.
+	cloud string
 }
 
-func (e *Error) Error() string { return e.Kind + ": " + e.Message }
-
-// ErrorCode is the code cloud-nuke's error checks, such as util.IsWarningError, read from e on any
-// cloud: the cloud's own code, except for a dependency or a throttle, which the driver may tell from
-// a message whose code says neither. Those read as AWS's codes for them, the ones the checks know,
-// so a delete that fails for a dependency still warns, and a throttle still pauses the run.
-func (e *Error) ErrorCode() string {
-	switch e.Kind {
-	case "dependencyViolation":
-		return "DependencyViolation"
-	case "throttled":
-		return "ThrottlingException"
+// Error says what failed. A nil *Error, which a driver that breaks the protocol can leave where an
+// error belongs, still reads as one, so a run that wraps or checks it does not crash.
+func (e *Error) Error() string {
+	if e == nil {
+		return "the cloud driver gave no reason"
 	}
-	if e.CloudCode != "" {
+	return e.Kind + ": " + e.Message
+}
+
+// ErrorCode is the code cloud-nuke's error checks, such as util.IsWarningError, read from e: the
+// cloud's own code, except for a throttle, which reads as AWS's ThrottlingException on any cloud, so
+// a throttle still pauses the run. On AWS a dependency reads as DependencyViolation too, since the
+// driver may tell one from a message whose code does not say so, and cloud-nuke's own AWS code warns
+// of it. On Google Cloud it keeps its own code, and fails, as cloud-nuke's own GCP code does.
+func (e *Error) ErrorCode() string {
+	switch {
+	case e == nil:
+		return ""
+	case e.Kind == "throttled":
+		return "ThrottlingException"
+	case e.Kind == "dependencyViolation" && e.cloud == "aws":
+		return "DependencyViolation"
+	case e.CloudCode != "":
 		return e.CloudCode
 	}
 	return e.Kind
 }
 
 // ErrorMessage and ErrorFault complete smithy.APIError, the interface cloud-nuke's error checks read.
-func (e *Error) ErrorMessage() string          { return e.Message }
+func (e *Error) ErrorMessage() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
 func (e *Error) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
+
+// retried are the kinds of a configure failure that may pass on another try. Open keeps any other,
+// such as accessDenied, as the driver's failure for the rest of the run.
+var retried = []string{"throttled", "internal", "timedOut", "cancelled", "conflict"}
+
+// lasting says whether a configure failure will fail again: the driver answered it with a kind
+// another try does not change. A driver that exited, or a configure that ran out of time, may work
+// on another try.
+func lasting(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && !slices.Contains(retried, e.Kind)
+}
 
 // Client is one running driver, configured for one target: an AWS account or a Google Cloud project.
 // It is safe for concurrent use.
@@ -138,24 +167,82 @@ type Client struct {
 
 	typesCache
 
+	// key is the client's entry in open.
+	key string
+	// cloud is the cloud configure said the driver serves, aws or gcp.
+	cloud string
+	// proc is the driver's process, and exited is closed once it has exited and exit says how. Both are
+	// nil for a client with no process.
+	proc   *os.Process
+	exited chan struct{}
+
 	mu      sync.Mutex
 	next    int
 	pending map[int]chan response
 	items   map[int][]Resource
-	err     error
+	// garbled holds, for a list, why a resource it sent could not be read.
+	garbled map[int]error
+	// typeOf holds the type of each resource a list or get returned, by its driver ID.
+	typeOf map[string]string
+	// stderr holds the last lines the driver wrote to standard error.
+	stderr []string
+	exit   *exitedError
+	// err is why calls fail: errExiting once the driver's output ended, then how it exited, or
+	// errClosed once Close stopped it.
+	err error
+}
+
+func newClient(in io.WriteCloser) *Client {
+	return &Client{in: in, pending: map[int]chan response{}, items: map[int][]Resource{}, garbled: map[int]error{}, typeOf: map[string]string{}}
 }
 
 type response struct {
-	Result json.RawMessage `json:"result"`
-	Error  *struct {
-		Message string `json:"message"`
-		Data    *Error `json:"data"`
-	} `json:"error"`
+	Result json.RawMessage
+	Error  *rpcError
 }
+
+type rpcError struct {
+	Message string `json:"message"`
+	Data    *Error `json:"data"`
+}
+
+var (
+	errExiting = errors.New("the cloud driver exited")
+	errClosed  = errors.New("the cloud driver was closed")
+)
+
+// exitedError is how the driver exited, with the last it wrote to standard error.
+type exitedError struct {
+	status  string
+	success bool
+	stderr  []string
+}
+
+func (e *exitedError) Error() string {
+	msg := "the cloud driver exited"
+	if e.status != "" {
+		msg += " (" + e.status + ")"
+	}
+	if len(e.stderr) > 0 {
+		msg += "; the last it wrote to standard error:\n" + strings.Join(e.stderr, "\n")
+	}
+	return msg
+}
+
+// stderrLines is how many of the driver's last lines on standard error an error carries.
+const stderrLines = 20
 
 // handshakeTimeout bounds how long Open waits for a driver to answer configure, so one that never
 // answers cannot hold Open forever.
 var handshakeTimeout = 2 * time.Minute
+
+// stopTimeout bounds how long Close waits for a driver's running calls to finish before it kills the
+// driver. A driver whose configure failed changes nothing yet, so Open waits only refusedStopTimeout,
+// long enough to read what the driver last wrote.
+var (
+	stopTimeout        = 30 * time.Second
+	refusedStopTimeout = 5 * time.Second
+)
 
 var (
 	openMu sync.Mutex
@@ -166,7 +253,10 @@ var (
 )
 
 // Open returns the driver at path configured for target, starting it on first use, or again once
-// it has exited. A run shares one process per cloud and target across every region and type.
+// it has exited or was closed. A run shares one process per cloud and target across every region and
+// type. A driver that cannot start, or whose configure fails in a way another try does not change,
+// such as accessDenied, fails every Open of it for the rest of the run; one that exits, runs out of
+// time or answers a kind such as throttled is started again by the next Open.
 func Open(ctx context.Context, path, target string) (*Client, error) {
 	openMu.Lock()
 	defer openMu.Unlock()
@@ -182,6 +272,7 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 		failed[key] = err
 		return nil, err
 	}
+	d.key = key
 	// Reading, deleting and turning off a protection before a delete, as cloud-nuke's own code does
 	// for some types, are all it needs; the driver refuses anything else for the session.
 	// Update is only for stamping a first-seen tag on a type the driver cannot date, and for clearing
@@ -189,19 +280,87 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "update", "delete", "lift"}, "caller": "cloud-nuke"}
 	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	if err := d.call(handshake, "configure", params, nil); err != nil {
-		// Closing its input stops the driver.
-		_ = d.in.Close()
+	var configured struct {
+		Cloud string `json:"cloud"`
+	}
+	if err := d.call(handshake, "configure", params, &configured); err != nil {
+		d.stop(refusedStopTimeout)
 		err = fmt.Errorf("configuring the cloud driver for %s: %w", target, err)
-		// A configure that ran out of time, the caller's or the handshake's, may work on another try,
-		// so only a failure that does not depend on the time is kept.
-		if handshake.Err() == nil {
+		// What the driver wrote to standard error, or an exit that was not clean, may say why.
+		var exited *exitedError
+		if !errors.As(err, &exited) {
+			d.mu.Lock()
+			if exit := d.exit; exit != nil && (!exit.success || len(exit.stderr) > 0) {
+				err = fmt.Errorf("%w; %s", err, exit.Error())
+			}
+			d.mu.Unlock()
+		}
+		if lasting(err) {
 			failed[key] = err
 		}
 		return nil, err
 	}
+	d.cloud = configured.Cloud
 	open[key] = d
 	return d, nil
+}
+
+// Close stops the driver for every holder of d: it starts no new cloud call, and Close waits for
+// those running to finish, for up to stopTimeout, before it kills the driver. A call made after Close
+// fails, and the next Open starts a new driver. Close returns how the driver exited if it was running
+// and did not exit cleanly; a driver that had already exited told its calls why.
+func (d *Client) Close() error {
+	openMu.Lock()
+	if open[d.key] == d {
+		delete(open, d.key)
+	}
+	openMu.Unlock()
+	stopped := d.stop(stopTimeout)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if stopped && d.exit != nil && !d.exit.success {
+		return d.exit
+	}
+	return nil
+}
+
+// CloseAll closes every driver Open started, as a run does before it exits.
+func CloseAll() error {
+	openMu.Lock()
+	clients := make([]*Client, 0, len(open))
+	for _, d := range open {
+		clients = append(clients, d)
+	}
+	openMu.Unlock()
+	var errs []error
+	for _, d := range clients {
+		if err := d.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// stop closes the driver's input, which stops it, and waits for it to exit, killing it if it has not
+// within wait. It reports whether the driver was running until then.
+func (d *Client) stop(wait time.Duration) bool {
+	d.mu.Lock()
+	running := d.err == nil
+	if running {
+		d.err = errClosed
+	}
+	d.mu.Unlock()
+	_ = d.in.Close()
+	if d.exited == nil {
+		return running
+	}
+	select {
+	case <-d.exited:
+	case <-time.After(wait):
+		_ = d.proc.Kill()
+		<-d.exited
+	}
+	return running
 }
 
 // running reports whether d's process is still answering.
@@ -229,28 +388,74 @@ func start(path string) (*Client, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("starting the cloud driver %s: %w", path, err)
 	}
-	d := &Client{in: in, pending: map[int]chan response{}, items: map[int][]Resource{}}
-	// The driver's own log is cloud-nuke's debug output, not the user's.
+	d := newClient(in)
+	d.proc = cmd.Process
+	d.exited = make(chan struct{})
 	logged := make(chan struct{})
 	go func() {
 		defer close(logged)
-		s := bufio.NewScanner(stderr)
-		for s.Scan() {
-			logging.Debugf("[cloud driver] %s", s.Text())
-		}
-		// A line too long to scan ends the log, but the rest is still read, or the driver would
-		// block on its next write.
-		_, _ = io.Copy(io.Discard, stderr)
+		d.readLog(stderr)
 	}()
-	// The driver exits when its standard input closes, which happens when cloud-nuke exits. Wait
-	// closes the pipes, so it waits until both are read to the end, or it could drop an answer the
-	// driver wrote just before it exited.
+	// The driver exits when its standard input closes, which happens when cloud-nuke exits or Close
+	// stops it. Wait closes the pipes, so it waits until both are read to the end, or it could drop an
+	// answer the driver wrote just before it exited. A call still waiting then fails with how the
+	// driver exited and the last it wrote to standard error.
 	go func() {
 		d.read(out)
 		<-logged
 		_ = cmd.Wait()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.exit = &exitedError{stderr: slices.Clone(d.stderr)}
+		if state := cmd.ProcessState; state != nil {
+			d.exit.status, d.exit.success = state.String(), state.Success()
+		}
+		if !errors.Is(d.err, errClosed) {
+			d.err = d.exit
+		}
+		close(d.exited)
+		for id, ch := range d.pending {
+			delete(d.pending, id)
+			close(ch)
+		}
 	}()
 	return d, nil
+}
+
+// readLog keeps the last lines the driver writes to standard error, for the error a call gets if the
+// driver exits. Its own log is cloud-nuke's debug output, except what it logs as a warning or an
+// error, which a person is told.
+func (d *Client) readLog(stderr io.Reader) {
+	s := bufio.NewScanner(stderr)
+	for s.Scan() {
+		line := s.Text()
+		d.mu.Lock()
+		d.stderr = append(d.stderr, line)
+		if len(d.stderr) > stderrLines {
+			d.stderr = slices.Clone(d.stderr[len(d.stderr)-stderrLines:])
+		}
+		d.mu.Unlock()
+		if warns(line) {
+			logging.Warnf("[cloud driver] %s", line)
+		} else {
+			logging.Debugf("[cloud driver] %s", line)
+		}
+	}
+	// A line too long to scan ends the log, but the rest is still read, or the driver would block on
+	// its next write.
+	_, _ = io.Copy(io.Discard, stderr)
+}
+
+// warns says whether a line of the driver's log is a warning or an error. The protocol leaves the log
+// to the driver, as text for a person; the drivers write one record a line, with a field such as
+// level=WARN.
+func warns(line string) bool {
+	for _, field := range strings.Fields(line) {
+		if field == "level=WARN" || field == "level=ERROR" {
+			return true
+		}
+	}
+	return false
 }
 
 // read hands each answer to the call waiting for it, and keeps each list.item for its list.
@@ -258,48 +463,73 @@ func (d *Client) read(out io.Reader) {
 	s := bufio.NewScanner(out)
 	s.Buffer(make([]byte, 1<<20), 64<<20)
 	for s.Scan() {
-		var m struct {
-			ID     *int            `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-			response
-		}
-		if json.Unmarshal(s.Bytes(), &m) != nil {
-			continue
-		}
-		d.mu.Lock()
-		switch {
-		case m.ID != nil:
-			if ch, ok := d.pending[*m.ID]; ok {
-				delete(d.pending, *m.ID)
-				ch <- m.response
-			}
-		case m.Method == "list.item":
-			var item struct {
-				RequestID int      `json:"requestId"`
-				Resource  Resource `json:"resource"`
-			}
-			if json.Unmarshal(m.Params, &item) != nil {
-				break
-			}
-			// An item for a request no longer waiting, as one its caller gave up on, is dropped.
-			if _, waiting := d.pending[item.RequestID]; waiting {
-				d.items[item.RequestID] = append(d.items[item.RequestID], item.Resource)
-			}
-		}
-		d.mu.Unlock()
+		d.take(s.Bytes())
 	}
 	d.mu.Lock()
-	d.err = errors.New("the cloud driver exited")
-	for id, ch := range d.pending {
-		delete(d.pending, id)
-		close(ch)
+	if d.err == nil {
+		d.err = errExiting
 	}
 	d.mu.Unlock()
 	// If reading stopped at a line too long to scan, the driver is stopped and the rest of its output
 	// is still read, so it never blocks on a write and Wait can return.
 	_ = d.in.Close()
 	_, _ = io.Copy(io.Discard, out)
+}
+
+// take handles one line of the driver's output.
+func (d *Client) take(line []byte) {
+	var m struct {
+		ID     *int            `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(line, &m); err != nil {
+		// It cannot be matched to a call. A list.item is still caught, by its list's count.
+		logging.Warnf("[cloud driver] ignoring a line of its output that cannot be read: %v", err)
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case m.ID != nil:
+		ch, ok := d.pending[*m.ID]
+		if !ok {
+			return
+		}
+		delete(d.pending, *m.ID)
+		r := response{Result: m.Result}
+		if len(m.Error) > 0 && string(m.Error) != "null" {
+			r.Error = &rpcError{}
+			if err := json.Unmarshal(m.Error, r.Error); err != nil {
+				r.Error = &rpcError{Message: "the cloud driver answered with an error that cannot be read: " + err.Error()}
+			}
+		}
+		ch <- r
+	case m.Method == "list.item":
+		var item struct {
+			RequestID int `json:"requestId"`
+		}
+		if json.Unmarshal(m.Params, &item) != nil {
+			// Its list's count catches it.
+			return
+		}
+		// An item for a request no longer waiting, as one its caller gave up on, is dropped.
+		if _, waiting := d.pending[item.RequestID]; !waiting {
+			return
+		}
+		var found struct {
+			Resource Resource `json:"resource"`
+		}
+		if err := json.Unmarshal(m.Params, &found); err != nil {
+			if d.garbled[item.RequestID] == nil {
+				d.garbled[item.RequestID] = err
+			}
+			return
+		}
+		d.items[item.RequestID] = append(d.items[item.RequestID], found.Resource)
+	}
 }
 
 // call sends one request and waits for its answer, decoding the result into out.
@@ -313,7 +543,7 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 	d.mu.Lock()
 	if d.err != nil {
 		d.mu.Unlock()
-		return 0, d.err
+		return 0, d.failure(ctx)
 	}
 	d.next++
 	id := d.next
@@ -330,6 +560,9 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 	}
 	if err != nil {
 		d.forget(id)
+		if ctx.Err() == nil && !d.running() {
+			return id, d.failure(ctx)
+		}
 		return id, err
 	}
 	select {
@@ -338,11 +571,11 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 		return id, ctx.Err()
 	case r, ok := <-ch:
 		if !ok {
-			return id, errors.New("the cloud driver exited before it answered")
+			return id, d.failure(ctx)
 		}
 		if r.Error != nil {
 			if r.Error.Data != nil && r.Error.Data.Kind != "" {
-				return id, &Error{Kind: r.Error.Data.Kind, Message: r.Error.Message, CloudCode: r.Error.Data.CloudCode}
+				return id, &Error{Kind: r.Error.Data.Kind, Message: r.Error.Message, CloudCode: r.Error.Data.CloudCode, cloud: d.cloud}
 			}
 			return id, errors.New(r.Error.Message)
 		}
@@ -353,12 +586,51 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 	}
 }
 
+// failure is why d no longer answers. Once its output has ended, it waits for the driver to exit, so
+// the error says how it exited and what it last wrote to standard error.
+func (d *Client) failure(ctx context.Context) error {
+	d.mu.Lock()
+	err := d.err
+	d.mu.Unlock()
+	if !errors.Is(err, errExiting) || d.exited == nil {
+		return err
+	}
+	select {
+	case <-d.exited:
+	case <-ctx.Done():
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.err
+}
+
 // forget drops a request its caller no longer waits for, with any list items it holds.
 func (d *Client) forget(id int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	delete(d.pending, id)
 	delete(d.items, id)
+	delete(d.garbled, id)
+}
+
+// own marks errors as the driver's, so they read as its cloud's errors.
+func (d *Client) own(errs ...*Error) {
+	for _, e := range errs {
+		if e != nil {
+			e.cloud = d.cloud
+		}
+	}
+}
+
+// TypeOf is the type of the resource with the driver ID id, as a list or a get through d returned it,
+// such as AWS::EC2::VPC. The protocol keeps IDs opaque, so a caller reads a type here rather than from
+// an ID. It is false for an ID no list or get returned, such as one only a reference names.
+func (d *Client) TypeOf(id string) (string, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	typ, ok := d.typeOf[id]
+	return typ, ok
 }
 
 // List lists typ in scopes, such as region names, or "all", with each resource's properties when
@@ -366,6 +638,7 @@ func (d *Client) forget(id int) {
 // hold resources the run cannot see.
 func (d *Client) List(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
 	var result struct {
+		Count  *int    `json:"count"`
 		Scopes []Scope `json:"scopes"`
 	}
 	params := map[string]any{"type": typ, "scopes": scopes}
@@ -374,17 +647,37 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 	}
 	id, err := d.request(ctx, "list", params, &result)
 	d.mu.Lock()
-	found := d.items[id]
+	found, garbled := d.items[id], d.garbled[id]
 	delete(d.items, id)
+	delete(d.garbled, id)
+	for _, r := range found {
+		d.typeOf[r.ID] = r.Type
+	}
 	d.mu.Unlock()
-	if err != nil {
+	// A list that lost a resource on the way could look complete, so it fails whole.
+	switch {
+	case err != nil:
 		return nil, nil, err
+	case garbled != nil:
+		return nil, nil, fmt.Errorf("the cloud driver listed a resource of %s that cannot be read: %w", typ, garbled)
+	case result.Count == nil:
+		return nil, nil, fmt.Errorf("the cloud driver's list of %s did not say how many resources it sent", typ)
+	case *result.Count != len(found):
+		return nil, nil, fmt.Errorf("the cloud driver's list of %s said it sent %d resources, but %d arrived", typ, *result.Count, len(found))
+	}
+	for _, r := range found {
+		d.own(r.ReadError)
 	}
 	var unread []Scope
 	disabled := map[string][]string{}
 	for _, sc := range result.Scopes {
 		switch {
 		case unreadStatus(sc.Status):
+			// The protocol has an unknown scope say why, but a status added later need not.
+			if sc.Error == nil {
+				sc.Error = &Error{Kind: "internal", Message: fmt.Sprintf("the cloud driver did not read %s in %s: it answered %s, with no reason", typ, sc.Scope, sc.Status)}
+			}
+			d.own(sc.Error)
 			unread = append(unread, sc)
 		case sc.Status == "disabled":
 			disabled[sc.Reason] = append(disabled[sc.Reason], sc.Scope)
@@ -430,6 +723,9 @@ func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]De
 		params["liftProtections"] = true
 	}
 	err := d.call(ctx, "delete", params, &result)
+	for _, r := range result.Results {
+		d.own(r.Error)
+	}
 	return result.Results, err
 }
 
@@ -451,6 +747,15 @@ func (d *Client) Get(ctx context.Context, ids []string, includeProperties bool) 
 		params["includeProperties"] = true
 	}
 	err := d.call(ctx, "get", params, &result)
+	d.mu.Lock()
+	for _, r := range result.Resources {
+		d.typeOf[r.ID] = r.Type
+		d.own(r.ReadError)
+	}
+	d.mu.Unlock()
+	for _, e := range result.Errors {
+		d.own(e.Error)
+	}
 	return result.Resources, result.Errors, err
 }
 
