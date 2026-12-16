@@ -1,9 +1,13 @@
 package aws
 
 import (
+	"context"
+	"reflect"
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/aws/resources"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
+	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,8 +36,8 @@ func TestGetAllRegisteredResources_NoDuplicateNames(t *testing.T) {
 }
 
 func TestRegisteredResources_GlobalAndRegionalCounts(t *testing.T) {
-	globalResources := getRegisteredGlobalResources()
-	regionalResources := getRegisteredRegionalResources()
+	globalResources := getRegisteredGlobalResources(nil)
+	regionalResources := getRegisteredRegionalResources(nil)
 	allResources := GetAllRegisteredResources()
 
 	assert.Greater(t, len(globalResources), 0, "should have global resources")
@@ -43,7 +47,7 @@ func TestRegisteredResources_GlobalAndRegionalCounts(t *testing.T) {
 }
 
 func TestRegisteredResources_GlobalContainsExpectedResources(t *testing.T) {
-	globalResources := getRegisteredGlobalResources()
+	globalResources := getRegisteredGlobalResources(nil)
 	names := make([]string, len(globalResources))
 	for i, r := range globalResources {
 		names[i] = r.ResourceName()
@@ -58,7 +62,7 @@ func TestRegisteredResources_GlobalContainsExpectedResources(t *testing.T) {
 }
 
 func TestRegisteredResources_RegionalContainsExpectedResources(t *testing.T) {
-	regionalResources := getRegisteredRegionalResources()
+	regionalResources := getRegisteredRegionalResources(nil)
 	names := make([]string, len(regionalResources))
 	for i, r := range regionalResources {
 		names[i] = r.ResourceName()
@@ -70,123 +74,49 @@ func TestRegisteredResources_RegionalContainsExpectedResources(t *testing.T) {
 	assert.Contains(t, names, "vpc")
 }
 
-// genericNames are the generic resource types the registry makes of driverTypes, each of which the
-// driver lists and deletes and whose resources carry tags.
-func genericNames(t *testing.T, driverTypes ...string) []string {
-	t.Helper()
-	t.Setenv(clouddriver.EnvVar("aws"), "/bin/true")
-	var types []clouddriver.Type
-	for _, typ := range driverTypes {
-		types = append(types, clouddriver.Type{Type: typ, Methods: []string{"list", "get", "delete"}, ScopeKinds: []string{"region"}, Taggable: true})
+// A moved type whose cloud-nuke code filters on its own tags keeps that code where the driver reports
+// no tags for its type, since through the driver no tag, cloud-nuke-excluded among them, could keep
+// one of its resources: an EventBridge schedule and a Macie session today, and a launch template with
+// a driver that reads no launch template's tags. A type whose code reads no tags, such as a launch
+// configuration, an EventBridge archive, whose tags AWS refuses to read, and a Lambda layer version,
+// filtered on its layer's tags, move all the same, as does a type the driver reports tags for.
+func TestATypeFilteredOnTagsTheDriverDoesNotReportKeepsItsOwnCode(t *testing.T) {
+	t.Setenv(clouddriver.EnvVar("aws"), "")
+	own := map[string]reflect.Type{}
+	for _, r := range getRegisteredRegionalResources(nil) {
+		own[r.ResourceName()] = reflect.TypeOf(r)
 	}
-	var names []string
-	for _, typ := range generic(types) {
-		name, _ := typ.Names()
-		names = append(names, name)
+	typ := func(name string, taggable bool) clouddriver.Type {
+		return clouddriver.Type{Type: name, ScopeKinds: []string{"region"}, Methods: []string{"list", "get", "delete"}, Taggable: taggable}
 	}
-	return names
-}
-
-// A driver type gets a generic resource type only when the driver lists and deletes it and none of
-// cloud-nuke's own types lists its resources as its own: by its driver type, by AlsoList, or under
-// another driver type, as a DB subnet group RDS, DocumentDB and Neptune share. One whose name another
-// type has is left out.
-func TestGenericTypesAreTheDriverTypesNoOwnTypeLists(t *testing.T) {
-	got := genericNames(t,
-		"AWS::EC2::ClientVpnEndpoint",
-		"AWS::EC2::VPC",
-		"AWS::ElastiCache::CacheCluster",
-		"AWS::Rds::ParameterGroup",
-		"AWS::SecurityHub::Hub",
-		"AWS::Route53::HealthCheck",
-		"AWS::Lambda::Layer",
-	)
-	assert.Equal(t, []string{"ec2-client-vpn-endpoint", "route53-health-check"}, got)
-}
-
-// RDS's API serves DocumentDB and Neptune too, and cloud-nuke's own code lists their instances,
-// clusters, global clusters and DB parameter groups as RDS ones, so their config sections govern them,
-// and no generic type lists them again. The DB subnet groups and the event subscriptions the three
-// services share are listed once, by rds-subnet-group and the generic rds-event-subscription. Cluster
-// parameter groups, which no type of cloud-nuke's own lists, keep their generic types.
-func TestDocumentDBAndNeptuneResourcesAreListedAsRDSOnes(t *testing.T) {
-	assert.Equal(t, []string{"rds-db-cluster-parameter-group", "rds-event-subscription", "doc-db-db-cluster-parameter-group", "neptune-db-cluster-parameter-group"}, genericNames(t,
-		"AWS::RDS::DBInstance", "AWS::RDS::DBCluster", "AWS::RDS::GlobalCluster", "AWS::RDS::DBSubnetGroup", "AWS::RDS::DBParameterGroup", "AWS::RDS::DBClusterParameterGroup", "AWS::RDS::EventSubscription",
-		"AWS::DocDB::DBInstance", "AWS::DocDB::DBCluster", "AWS::DocDB::GlobalCluster", "AWS::DocDB::DBSubnetGroup", "AWS::DocDB::DBClusterParameterGroup",
-		"AWS::Neptune::DBInstance", "AWS::Neptune::DBCluster", "AWS::Neptune::GlobalCluster", "AWS::Neptune::DBSubnetGroup", "AWS::Neptune::DBParameterGroup", "AWS::Neptune::DBClusterParameterGroup", "AWS::Neptune::EventSubscription",
-	))
-}
-
-// A type cloud-nuke's own types only delete along with their own, such as a transit gateway's
-// attachments, keeps its generic type, so one left on its own is still deleted. Before, each type an
-// option named counted as covered, and none of these had a generic type. A type that is another's own,
-// such as an Elastic IP, and one listed under another type stay out.
-func TestTypesOnlyDeletedAsDependentsKeepTheirGenericTypes(t *testing.T) {
-	before := []string{
-		"AWS::EC2::TransitGatewayAttachment",
-		"AWS::EC2::TransitGatewayConnect",
-		"AWS::EC2::VPNGateway",
-		"AWS::EFS::AccessPoint",
-		"AWS::EKS::FargateProfile",
-		"AWS::EKS::Nodegroup",
-		"AWS::ElasticBeanstalk::Environment",
-		"AWS::IAM::VirtualMFADevice",
-		"AWS::Kinesis::StreamConsumer",
-		"AWS::SageMaker::App",
-		"AWS::SageMaker::InferenceComponent",
-		"AWS::SageMaker::MlflowTrackingServer",
-		"AWS::SageMaker::Space",
-		"AWS::SageMaker::UserProfile",
-		"AWS::VpcLattice::ServiceNetworkResourceAssociation",
-		"AWS::VpcLattice::ServiceNetworkServiceAssociation",
-		"AWS::VpcLattice::ServiceNetworkVpcAssociation",
-		"AWS::EC2::EIP",
-		"AWS::EC2::Instance",
-		"AWS::IAM::InstanceProfile",
-		"AWS::EFS::FileSystem",
-		"AWS::Macie::Member",
-		"AWS::Lambda::Layer",
+	clouddrivertest.UseTypes(t, []clouddriver.Type{
+		typ("AWS::Scheduler::Schedule", false),
+		typ("AWS::Macie::Session", false),
+		typ("AWS::EC2::LaunchTemplate", false),
+		typ("AWS::AutoScaling::LaunchConfiguration", false),
+		typ("AWS::Events::Archive", false),
+		typ("AWS::Lambda::LayerVersion", false),
+		typ("AWS::Lambda::Layer", true),
+		typ("AWS::Events::Rule", true),
+	})
+	cfg, _ := standIn(t, nil)
+	types, err := resources.DriverTypes(context.Background(), cfg)
+	require.NoError(t, err)
+	want := map[string]bool{
+		"event-bridge-schedule": true,
+		"macie-member":          true,
+		"launch-template":       true,
+		"launch-configuration":  false,
+		"event-bridge-archive":  false,
+		"lambda-layer":          false,
+		"event-bridge-rule":     false,
+		"ec2":                   false,
 	}
-	after := []string{
-		"ec2-transit-gateway-attachment",
-		"ec2-transit-gateway-connect",
-		"ec2-vpn-gateway",
-		"efs-access-point",
-		"eks-fargate-profile",
-		"eks-nodegroup",
-		"elastic-beanstalk-environment",
-		"iam-virtual-mfa-device",
-		"kinesis-stream-consumer",
-		"sage-maker-app",
-		"sage-maker-inference-component",
-		"sage-maker-mlflow-tracking-server",
-		"sage-maker-space",
-		"sage-maker-user-profile",
-		"vpc-lattice-service-network-resource-association",
-		"vpc-lattice-service-network-service-association",
-		"vpc-lattice-service-network-vpc-association",
-	}
-	assert.Equal(t, after, genericNames(t, before...))
-}
-
-// With a driver, a type moved to it lists its driver types through it, so no generic type takes them
-// though nativeDriverTypes does not name them. What it only deletes along with them is not its own.
-func TestAMovedTypeListsAndDeletesThroughTheDriver(t *testing.T) {
-	t.Setenv(clouddriver.EnvVar("aws"), "/bin/true")
-	covers := map[string][]string{}
-	for _, r := range append(globalResources(), regionalResources()...) {
-		if d, ok := r.(interface{ DriverTypes() []string }); ok {
-			covers[r.ResourceName()] = d.DriverTypes()
+	kept := map[string]bool{}
+	for _, r := range getRegisteredRegionalResources(types) {
+		if _, ok := want[r.ResourceName()]; ok {
+			kept[r.ResourceName()] = reflect.TypeOf(r) == own[r.ResourceName()]
 		}
 	}
-	assert.Equal(t, []string{"AWS::KMS::Key"}, covers["kms-customer-key"])
-	assert.Equal(t, []string{"AWS::EC2::NetworkInterface"}, covers["network-interface"])
-	assert.Equal(t, []string{"AWS::SecurityHub::Hub"}, covers["security-hub"])
-	assert.Equal(t, []string{"AWS::Macie::Session"}, covers["macie-member"])
-	assert.Equal(t, []string{"AWS::EC2::PlacementGroup"}, covers["ec2-placement-groups"])
-	assert.Equal(t, []string{"AWS::RDS::DBInstance", "AWS::DocDB::DBInstance", "AWS::Neptune::DBInstance"}, covers["rds-instance"])
-	assert.Equal(t, []string{"AWS::RDS::DBCluster", "AWS::DocDB::DBCluster", "AWS::Neptune::DBCluster"}, covers["rds-cluster"])
-	assert.Equal(t, []string{"AWS::RDS::GlobalCluster", "AWS::DocDB::GlobalCluster", "AWS::Neptune::GlobalCluster"}, covers["rds-global-cluster"])
-	assert.Equal(t, []string{"AWS::RDS::DBParameterGroup", "AWS::Neptune::DBParameterGroup"}, covers["rds-parameter-group"])
-	assert.Empty(t, nativeDriverTypes)
+	assert.Equal(t, want, kept)
 }

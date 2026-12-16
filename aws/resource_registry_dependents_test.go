@@ -29,9 +29,24 @@ func TestMain(m *testing.M) {
 var standIns int
 
 // registered returns the registry's type named name, listing and deleting through a stand-in driver
-// that holds fixtures. Each test gets an account of its own, which a stand-in STS reports, so it gets
-// a driver of its own.
+// that holds fixtures.
 func registered(t *testing.T, name string, fixtures []clouddriver.Resource) resources.AwsResource {
+	t.Helper()
+	cfg, account := standIn(t, fixtures)
+	for _, r := range append(getRegisteredGlobalResources(nil), getRegisteredRegionalResources(nil)...) {
+		if r.ResourceName() == name {
+			r.Init(cfg, account)
+			return r
+		}
+	}
+	t.Fatalf("no registered type %s", name)
+	return nil
+}
+
+// standIn points the AWS driver at a stand-in that holds fixtures, and returns a config for
+// us-east-1 and the account it belongs to. Each test gets an account of its own, which a stand-in STS
+// reports, so it gets a driver of its own.
+func standIn(t *testing.T, fixtures []clouddriver.Resource) (aws.Config, string) {
 	t.Helper()
 	created := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	for i := range fixtures {
@@ -56,14 +71,7 @@ func registered(t *testing.T, name string, fixtures []clouddriver.Resource) reso
 		Credentials:  credentials.NewStaticCredentialsProvider("AKID"+account, "secret", ""),
 		BaseEndpoint: aws.String(sts.URL),
 	}
-	for _, r := range append(globalResources(), regionalResources()...) {
-		if r.ResourceName() == name {
-			r.Init(cfg, account)
-			return r
-		}
-	}
-	t.Fatalf("no registered type %s", name)
-	return nil
+	return cfg, account
 }
 
 // nukeAll lists r with an empty config, checks it selects want, and deletes them.
