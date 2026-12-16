@@ -49,9 +49,13 @@ func TestADriverBackedGCPTypeIsTheSameTypeToAUser(t *testing.T) {
 	}
 	unreadable := service("us-central1", "test-unreadable", nil, true)
 	unreadable.ReadError = &clouddriver.Error{Kind: "accessDenied", Message: "not allowed"}
+	recent := service("us-central1", "test-new", map[string]string{}, true)
+	now := time.Now()
+	recent.CreatedAt = &now
 	own := NewCloudRunServices()
 	r := driverBackedOf(t, own, typ, []clouddriver.Resource{
 		service("us-central1", "test-api", map[string]string{}, true),
+		recent,
 		service("us-central1", "test-kept", map[string]string{"cloud-nuke-excluded": "true"}, true),
 		service("us-central1", "test-deleting", map[string]string{}, false),
 		service("us-central1", "prod-api", map[string]string{}, true),
@@ -62,9 +66,13 @@ func TestADriverBackedGCPTypeIsTheSameTypeToAUser(t *testing.T) {
 	require.Equal(t, own.MaxBatchSize(), r.MaxBatchSize())
 	require.Equal(t, LocationAppliedByLister, r.LocationScope())
 
-	// names_regex matches the short name, as cloud-nuke's own code matches it, and the identifier is
-	// the relative name, which its own code reports.
-	cfg := config.Config{GcpCloudRunService: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^test-")}}}}}
+	// names_regex matches the short name and the time filters the creation time, as cloud-nuke's own
+	// code matches them, and the identifier is the relative name, which its own code reports.
+	cutoff := time.Now().Add(-24 * time.Hour)
+	cfg := config.Config{GcpCloudRunService: config.ResourceType{
+		IncludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^test-")}}},
+		ExcludeRule: config.FilterRule{TimeAfter: &cutoff},
+	}}
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{"projects/p/locations/us-central1/services/test-api"}, ids)
@@ -296,10 +304,18 @@ func TestProtectedComputeInstancesAreWarnedOfOnce(t *testing.T) {
 	require.Contains(t, said, "Leaving 2 compute instances alone: they carry deletion protection, which Compute Engine refuses to delete through.")
 }
 
-// A type with no location refuses --region through the driver as it does through cloud-nuke's own code.
+// A type with no location, as Pub/Sub topics have none, lists what the driver puts in global, and
+// refuses --region through the driver as it does through cloud-nuke's own code.
 func TestADriverBackedGCPTypeWithNoLocationRefusesARegion(t *testing.T) {
-	r := driverBackedOf(t, NewPubSubTopics(), "pubsub.googleapis.com/Topic", nil, GcpConfig{Locations: []string{"us-central1"}})
+	const typ = "pubsub.googleapis.com/Topic"
+	topic := clouddriver.Resource{NativeID: "projects/p/topics/t", Scope: "global", Name: "t", Tags: map[string]string{}, Deletable: true}
+	r := driverBackedOf(t, NewPubSubTopics(), typ, []clouddriver.Resource{topic}, GcpConfig{}, FirstSeenAge())
 	require.Equal(t, LocationNone, r.LocationScope())
-	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"projects/p/topics/t"}, ids)
+
+	r = driverBackedOf(t, NewPubSubTopics(), typ, nil, GcpConfig{Locations: []string{"us-central1"}}, FirstSeenAge())
+	_, err = r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.ErrorAs(t, err, &LocationFilterNotApplicableError{})
 }

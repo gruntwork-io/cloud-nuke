@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
+	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/logging"
 	"github.com/gruntwork-io/cloud-nuke/resource"
 	"github.com/gruntwork-io/cloud-nuke/util"
@@ -287,9 +288,9 @@ func (o driverOptions) warnLeftBehind(found, kept []clouddriver.Resource) {
 	}
 }
 
-// inRounds has nuke delete identifiers in rounds by the depth each has, the deepest first, one call
+// deepestFirst has nuke delete identifiers in rounds by the depth each has, the deepest first, one call
 // each, so a replica is gone before its primary's delete starts.
-func inRounds(nuke resource.NukerFunc[*clouddriver.Client], depth func(ident string) int) resource.NukerFunc[*clouddriver.Client] {
+func deepestFirst(nuke resource.NukerFunc[*clouddriver.Client], depth func(ident string) int) resource.NukerFunc[*clouddriver.Client] {
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, typ string, identifiers []*string) []resource.NukeResult {
 		rounds := map[int][]*string{}
 		for _, ident := range identifiers {
@@ -311,7 +312,7 @@ func inRounds(nuke resource.NukerFunc[*clouddriver.Client], depth func(ident str
 // labels the driver reports, unless an option says otherwise. --region keeps the resources in the
 // locations it names, and a type with no location still refuses it. A resource the driver could not
 // read, or says cannot be deleted, is left out, and a location it could not read is left with a
-// warning.
+// warning, as judgeScopes says.
 func DriverBacked(r GcpResource, driverType string, opts ...DriverBackedOption) GcpResource {
 	if clouddriver.Path("gcp") == "" {
 		return r
@@ -324,7 +325,72 @@ func DriverBacked(r GcpResource, driverType string, opts ...DriverBackedOption) 
 	if r.LocationScope() == LocationNone {
 		scope = LocationNone
 	}
-	// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
-	batch := min(r.MaxBatchSize(), 100)
-	return throughDriver(r.ResourceName(), batch, r.GetAndSetResourceConfig, scope, driverType, o)
+	var known clouddriver.IDs
+	var filter GcpConfig
+	// depth is how deep each resource the list found lies along o.parentProp, by its name.
+	var depth map[string]int
+	nuke := known.Nuker(false, driverType)
+	if o.parentProp != "" {
+		nuke = deepestFirst(nuke, func(ident string) int { return depth[known.Listed(ident).Name] })
+	}
+	return NewGcpResourceWithLocationScope(&resource.Resource[*clouddriver.Client]{
+		ResourceTypeName: r.ResourceName(),
+		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
+		BatchSize: min(r.MaxBatchSize(), 100),
+		InitClient: WrapGcpInitClient(func(res *resource.Resource[*clouddriver.Client], cfg GcpConfig) {
+			res.Scope.ProjectID = cfg.ProjectID
+			filter = cfg
+			// Each attempt sets the outcome, so a later Init that succeeds clears an earlier failure.
+			res.Client, res.InitializationError = clouddriver.Open(context.Background(), clouddriver.Path("gcp"), cfg.ProjectID)
+		}),
+		ConfigGetter: r.GetAndSetResourceConfig,
+		Lister: func(ctx context.Context, d *clouddriver.Client, _ resource.Scope, cfg config.ResourceType) ([]*string, error) {
+			found, scopes, err := d.ListEveryScope(ctx, driverType, "all", o.includeProperties())
+			if err != nil {
+				return nil, err
+			}
+			if err = judgeScopes(driverType, scopes, o.keepsScope(filter)); err != nil {
+				return nil, err
+			}
+			depth = o.depths(found)
+			var kept, notDeletable []clouddriver.Resource
+			for _, one := range found {
+				if !o.inLocation(filter, one) {
+					continue
+				}
+				if !deletable(one) {
+					notDeletable = append(notDeletable, one)
+					continue
+				}
+				if slices.Contains(o.skipNamed, one.Name) {
+					logging.Debugf("Skipping %s: its name is one the type leaves out", one.NativeID)
+					continue
+				}
+				at := o.timeOf(one)
+				if at == nil && o.firstSeen {
+					if at, err = firstSeen(ctx, d, one); err != nil {
+						logging.Warnf("Skipping %s: %v", one.NativeID, err)
+						continue
+					}
+				}
+				name := o.nameOf(one)
+				if !cfg.ShouldInclude(config.ResourceValue{Name: &name, Time: at, Tags: o.labelsOf(one)}) {
+					continue
+				}
+				kept = append(kept, one)
+			}
+			o.warnProtected(ctx, d, notDeletable)
+			o.warnLeftBehind(found, kept)
+			// The deepest go first, so no batch holds a resource that one in a later batch names.
+			slices.SortStableFunc(kept, func(a, b clouddriver.Resource) int { return depth[b.Name] - depth[a.Name] })
+			keep := make([]*string, len(kept))
+			for i, one := range kept {
+				ident := o.identOf(one)
+				known.Put(ident, one)
+				keep[i] = &ident
+			}
+			return keep, nil
+		},
+		Nuker: nuke,
+	}, scope)
 }

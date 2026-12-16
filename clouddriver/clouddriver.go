@@ -85,9 +85,7 @@ func (r Resource) Property(path string) any {
 
 // Scope is how a list went in one scope: ok, disabled, or unknown when it could not be read.
 type Scope struct {
-	Scope string `json:"scope"`
-	// Kind is what kind of scope it is: global, region or zone.
-	Kind   string `json:"kind"`
+	Scope  string `json:"scope"`
 	Status string `json:"status"`
 	// Reason says why a scope is disabled, and whether it can still hold resources: only notOffered
 	// means it cannot.
@@ -168,16 +166,10 @@ type Client struct {
 	// driver to read its input never stops read from taking the driver's answers.
 	writing sync.Mutex
 
-	typesCache
-
-	scopesCache
-
 	// key is the client's entry in open.
 	key string
-	// cloud is the cloud configure said the driver serves, aws or gcp, and levels are what configure
-	// said the session may do.
-	cloud  string
-	levels []string
+	// cloud is the cloud configure said the driver serves, aws or gcp.
+	cloud string
 	// proc is the driver's process, and exited is closed once it has exited and exit says how. Both are
 	// nil for a client with no process.
 	proc   *os.Process
@@ -349,8 +341,7 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	var configured struct {
-		Cloud  string   `json:"cloud"`
-		Levels []string `json:"levels"`
+		Cloud string `json:"cloud"`
 	}
 	if err := d.call(handshake, "configure", params, &configured); err != nil {
 		d.stop(refusedStopTimeout)
@@ -366,7 +357,7 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 		}
 		return nil, lasting(err), err
 	}
-	d.cloud, d.levels = configured.Cloud, configured.Levels
+	d.cloud = configured.Cloud
 	return d, false, nil
 }
 
@@ -941,38 +932,7 @@ func expectOf(r Resource) map[string]any {
 	return expect
 }
 
-// unreadStatus says whether a list's scope status means the scope was not read: unknown, or a status
-// this client does not know, which the protocol says to read as unknown.
-func unreadStatus(status string) bool { return status != "ok" && status != "disabled" }
-
-// scopesCache holds a client's answer to scopes, once the driver gave one.
-type scopesCache struct {
-	scopesMu sync.Mutex
-	scopes   []Scope
-}
-
-// Scopes are the target's scopes, as the driver lists them: global, then on AWS every region, and on
-// Google Cloud every region and zone Compute Engine lists, which are none with the Compute Engine API
-// off. The driver reads them once a session, so a client asks only until it has an answer.
-func (d *Client) Scopes(ctx context.Context) ([]Scope, error) {
-	d.scopesMu.Lock()
-	defer d.scopesMu.Unlock()
-	if d.scopes != nil {
-		return d.scopes, nil
-	}
-	var result struct {
-		Scopes []Scope `json:"scopes"`
-	}
-	if err := d.call(ctx, "scopes", map[string]any{}, &result); err != nil {
-		return nil, fmt.Errorf("asking the cloud driver for the target's scopes: %w", err)
-	}
-	for _, sc := range result.Scopes {
-		d.own(sc.Error)
-	}
-	d.scopes = result.Scopes
-	return d.scopes, nil
-}
-
 // Unread reports whether sc is a scope the list could not finish, which may hold resources it did
-// not send.
-func (sc Scope) Unread() bool { return unreadStatus(sc.Status) }
+// not send: its status is unknown, or one this client does not know, which the protocol says to read
+// as unknown.
+func (sc Scope) Unread() bool { return sc.Status != "ok" && sc.Status != "disabled" }

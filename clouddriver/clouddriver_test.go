@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,6 +38,9 @@ const (
 	stderrEnv = "CLOUDDRIVER_TEST_STDERR"
 	// lingerEnv, when set, has the stand-in in any mode wait a minute once its input closes.
 	lingerEnv = "CLOUDDRIVER_TEST_LINGER"
+	// levelsEnv names a file the stand-in appends the levels each configure asked for to, one
+	// configure a line.
+	levelsEnv = "CLOUDDRIVER_TEST_LEVELS"
 )
 
 func TestMain(m *testing.M) {
@@ -77,9 +81,11 @@ func serve(mode string) {
 			if lines := os.Getenv(stderrEnv); lines != "" {
 				fmt.Fprintln(os.Stderr, lines)
 			}
+			if f, err := os.OpenFile(os.Getenv(levelsEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = fmt.Fprintln(f, strings.Join(req.Params.Levels, " "))
+				_ = f.Close()
+			}
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"cloud": os.Getenv(cloudEnv), "levels": req.Params.Levels}})
-		case req.Method == "scopes":
-			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"scopes": []any{map[string]any{"scope": "global", "kind": "global", "status": "ok"}}}})
 		case req.Method == "list":
 			for _, line := range strings.Split(os.Getenv(listEnv), "\n") {
 				fmt.Println(strings.ReplaceAll(line, "$ID", strconv.Itoa(req.ID)))
@@ -275,25 +281,19 @@ func TestAListsErrorsAreTheDriversCloudsErrors(t *testing.T) {
 func TestOpenAsksForTheLevelsTheRunAllows(t *testing.T) {
 	t.Cleanup(func() { allowed = nil })
 	allowed = nil
+	levels := filepath.Join(t.TempDir(), "levels")
+	t.Setenv(levelsEnv, levels)
 	path := useDriver(t, "answer")
-	reader, err := Open(context.Background(), path, t.Name()+"/read")
+	_, err := Open(context.Background(), path, t.Name()+"/read")
 	require.NoError(t, err)
-	require.Equal(t, []string{"read"}, reader.levels)
 
 	Allow("update")
 	Allow("delete", "lift", "update")
-	deleter, err := Open(context.Background(), path, t.Name()+"/delete")
+	_, err = Open(context.Background(), path, t.Name()+"/delete")
 	require.NoError(t, err)
-	require.Equal(t, []string{"read", "update", "delete", "lift"}, deleter.levels)
-}
-
-// Scopes returns the target's scopes as the driver lists them.
-func TestScopesAreTheTargetsScopes(t *testing.T) {
-	c, err := Open(context.Background(), useDriver(t, "answer"), t.Name())
+	asked, err := os.ReadFile(levels)
 	require.NoError(t, err)
-	scopes, err := c.Scopes(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, []Scope{{Scope: "global", Kind: "global", Status: "ok"}}, scopes)
+	require.Equal(t, "read\nread update delete lift\n", string(asked))
 }
 
 // A driver that exits says how, with the last of what it wrote to standard error, and the next Open
@@ -381,10 +381,10 @@ func TestCloseKillsADriverThatDoesNotStop(t *testing.T) {
 // A scope status the client does not know is read as unknown, so a list never looks complete because
 // of a status added later.
 func TestAnUnknownScopeStatusIsUnread(t *testing.T) {
-	require.True(t, unreadStatus("someday"))
-	require.True(t, unreadStatus("unknown"))
-	require.False(t, unreadStatus("ok"))
-	require.False(t, unreadStatus("disabled"))
+	require.True(t, Scope{Status: "someday"}.Unread())
+	require.True(t, Scope{Status: "unknown"}.Unread())
+	require.False(t, Scope{Status: "ok"}.Unread())
+	require.False(t, Scope{Status: "disabled"}.Unread())
 }
 
 type nopCloser struct{ *bytes.Buffer }
