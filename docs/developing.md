@@ -44,7 +44,7 @@ A driver-backed type keeps its name, its config section and the identifiers its 
 
 A command starts the driver with only what it needs: reading, and updating to stamp a first-seen tag, for `inspect-aws`, `inspect-gcp` and a run with `--dry-run`, which may only read under `--exclude-first-seen`; and deleting and turning off protections too only for a run that deletes. The command stops the driver before it exits.
 
-A delete the driver says something still depends on warns, a throttled one pauses the run, and any other failure keeps AWS's error code, so a service control policy's deny warns or fails as it does through cloud-nuke's own code. Some results still differ:
+A failure keeps the error code AWS gave the driver, so it warns or fails as it does through cloud-nuke's own code: a `DependencyViolation` or a service control policy's deny warns, and a `DeleteConflict` or `TrafficPolicyInUse` fails. A dependency the driver reports with no code warns, and a throttled call pauses the run. Some results still differ:
 
 - A type whose tags cloud-nuke's own code never reads, such as an SES configuration set, honors its tags, including `cloud-nuke-excluded`.
 - A CloudFormation stack's delete waits until the stack is gone and fails if its delete fails.
@@ -60,7 +60,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A region where Cloud Control does not offer the type is skipped with a warning, where cloud-nuke's own code may still find its resources there.
 - An EventBridge archive is listed and deleted. cloud-nuke's own code skips every archive, since AWS refuses to read an archive's tags.
 - A delete carries the uid and creation time its list read, so a resource replaced by another of the same name since the list is left alone and its delete fails.
-- A delete call may run as long as cloud-nuke's own code waits for the type's resources to go: 5 minutes, or longer for types such as EKS clusters and CloudFront distributions. The time covers the whole call, up to 100 resources, where cloud-nuke's own code waits for some types one resource at a time. A delete still running then warns, as a wait that runs out does, and a later round sends it again.
+- A delete call may run as long as cloud-nuke's own code waits for the type's resources to go, and at least 5 minutes, as for EKS clusters and CloudFront distributions. A type it never waits for, or whose delete first empties it, such as an S3 bucket, an ECR repository or a Backup vault, has no limit. A call with a limit holds no more resources than the driver deletes at once, so the limit runs for each resource. A delete still running then warns, as a wait that runs out does, and a later round sends it again. A delete the limit ended before the driver began it, as when other regions' deletes keep the driver busy, fails, and a later round sends it again.
 - A resource that another resource being deleted references is not sent while that one is not deleted, since AWS would refuse it. It fails the run unless a later round deletes it, where cloud-nuke's own code tries its delete and AWS's `DependencyViolation` warns.
 - An Amazon Managed Service for Prometheus workspace is listed whatever its status, where cloud-nuke's own code lists only active ones.
 - A Route 53 hosted zone is reported by its zone ID, such as `Z0123456789`, where cloud-nuke's own code reports `/hostedzone/Z0123456789|example.com.`.
@@ -70,10 +70,9 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A VPC's delete does not detach a network interface from an instance first, so one still attached fails the VPC's delete, where cloud-nuke's own code force-detaches it.
 - An EventBridge rule another AWS service manages fails its delete, where cloud-nuke's own code deletes it with `Force`.
 - A KMS key is scheduled for deletion with its own pending window, 30 days by default, where cloud-nuke's own code asks for 7.
-- A multi-Region replica KMS key is not listed, where cloud-nuke's own code lists it as a `kms-customer-key`. The driver lists replica keys as `AWS::KMS::ReplicaKey`, but an alias names the key it points at as an `AWS::KMS::Key`, so `kms-customer-key` could not match a replica by its aliases.
 - A resource aged by its first-seen tag that the config leaves out by name or tag gets no tag, where cloud-nuke's own code stamps it for every such type but `ecs-cluster` and `rds-subnet-group`, so a later run that takes it ages it from that run.
 - CloudWatch dashboards are listed once, in `global`, since a dashboard belongs to no region, where cloud-nuke's own code lists them in each region. A run whose `--region` leaves out `global` leaves them alone.
-- A key pair's delete also deletes the Systems Manager parameter `/ec2/keypair/<KeyPairId>` that holds its private key, which AWS made with it, where cloud-nuke's own code leaves the parameter. A key pair whose parameter carries `cloud-nuke-excluded`, or whose parameter's name or tags the `SSMParameter` section's rules leave out, is left out, and so, with a warning, is one whose parameter the driver cannot read.
+- A key pair's delete also deletes the Systems Manager parameter `/ec2/keypair/<KeyPairId>` that holds its private key, which AWS made with it, where cloud-nuke's own code leaves the parameter. A key pair with such a parameter is left out unless the run deletes the parameter too: the run selects `ssm-parameter`, and the parameter passes every rule of the `SSMParameter` section, dated by when it last changed. One whose parameter the driver cannot read is left out with a warning.
 - AWS Config rules, transit gateways, MSK clusters and Amazon MQ brokers are listed whatever their state, which the driver does not report for them, where cloud-nuke's own code leaves out a rule that is not `ACTIVE`, a gateway being deleted or deleted, a cluster being created, being deleted or in maintenance, and a broker being created or deleted or whose creation failed.
 - A route table associated with an internet or virtual private gateway fails its delete, and so does its VPC's, since the driver cannot list such an association, where cloud-nuke's own code first removes it.
 - In the organization's delegated Security Hub administrator account, a hub's delete warns before it changes anything, where cloud-nuke's own code first tries to remove the hub's member accounts and AWS then refuses to disable Security Hub.
@@ -99,8 +98,7 @@ The options:
 |---|---|---|
 | `AlsoList(types...)` | Lists the resources of more driver types as resources of this one. | `cloudwatch-alarm` |
 | `DefaultsBy(flag, path, skipNormally)` | When `flag` finds `default_only` set, keeps only resources whose property at `path` is true; with `skipNormally`, any other run leaves those out. | `vpc` |
-| `DefaultsByVPC(flag)` | When `flag` finds `default_only` set, keeps only resources that reference a default VPC. | `nat-gateway` |
-| `DefaultsByVPCProperty(flag, path)` | Does what `DefaultsByVPC` does, but reads the VPC from the property at `path`, for a type whose VPC the driver does not count as a reference. | `network-interface` |
+| `DefaultsByVPC(flag, path...)` | When `flag` finds `default_only` set, keeps only resources that reference a default VPC, or, given `path`, that hold one's ID in the property at `path`, for a type whose VPC the driver does not count as a reference. | `nat-gateway`, `network-interface` |
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. | `secrets-manager` |
 | `IdentifyByProperty(paths...)` | Reports a resource by these properties joined by `:`. The delete still uses the driver's ID. | `ec2-keypairs` |
 | `NoName()` | Has `names_regex` match an empty name. | `ebs-snapshot` |
@@ -114,17 +112,16 @@ The options:
 | `FirstSeenAge()` | Dates a resource the driver reports no creation time for by its `cloud-nuke-first-seen` tag, which the first run that sees it stamps through the driver. | `sns-topic` |
 | `FirstSeenAgeFromNextRun()` | Dates as `FirstSeenAge` does, and leaves a resource out of the run that stamps it. | `ecs-cluster` |
 | `FirstSeenAgeOnly()` | Dates as `FirstSeenAge` does, even a resource the driver reports a creation time for. | `ec2-endpoint` |
-| `NameFromProperty(path)` | Has `names_regex` match the property at `path`. | `sqs` |
-| `NameFromPropertyWithout(path, prefix)` | Has `names_regex` match the property at `path` without `prefix`. | `oidc-provider` |
+| `NameFromProperty(path, prefixes...)` | Has `names_regex` match the property at `path`, less the first of `prefixes` it starts with. | `sqs`, `oidc-provider` |
 | `OnlyWhen(path, values...)` | Lists a resource only when its property at `path` is one of `values`. | `grafana` |
 | `SkipWhen(path, values...)` | Leaves out a resource whose property at `path` is one of `values`. | `rds-cluster-snapshot` |
-| `SkipWhenTagged(key, value)` | Leaves out a resource whose tag `key` is `value`. | `ami` |
-| `SkipWhenTagKey(key)` | Leaves out a resource that carries the tag `key`, whatever its value. | `ebs-snapshot` |
-| `SkipWhenCascadeKept(type, prefix, path, section)` | Leaves out a resource whose delete AWS cascades to the resource of `type` named `prefix` and its property at `path`, when that one carries `cloud-nuke-excluded` or the name and tag rules of the config section `section` picks leave it out. One whose cascade the driver could not read is left out with a warning. | `ec2-keypairs` |
+| `SkipWhenTagged(key, values...)` | Leaves out a resource whose tag `key` is one of `values`, or, with no `values`, that carries the tag `key` at all. | `ami`, `ebs-snapshot` |
+| `SkipWhenCascadeKept(type, prefix, path, cascade, timePath)` | Leaves out a resource whose delete AWS cascades to the resource of `type` named `prefix` and its property at `path`, unless the run selects the cloud-nuke type `cascade` and that resource passes every rule of `cascade`'s config section, dated by its property at `timePath`. One whose cascade the driver could not read is left out with a warning. | `ec2-keypairs` |
 | `TagsFromParent(type, path)` | Gives a resource the tags of the resource of `type` it names at `path`, by a reference or by that resource's identifier or name, under its own. One whose parent the driver did not list or could not read is left out. | `lambda-layer` |
 | `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted, or that references, or is named by, one of another such type it deletes. A failure there is logged and the delete goes on, and a delete that then fails names it. | `ec2` |
-| `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`, other than one that also names it otherwise, as a group's own rule whose source is the group. | `security-group` |
+| `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`, other than one that also names it otherwise, as a group's own rule whose source is the group. One that names a resource another `AlsoDelete` reaches goes only when what it belongs to goes too, as a rule of one of a VPC's groups. | `security-group`, `vpc` |
 | `DeepestFirst(type, path)` | Has `AlsoDelete` delete the resources of `type` by the number at `path`, the highest first, each in calls of its own. | `ipam` |
+| `OneAtATime(type)` | Has `AlsoDelete` send at most one resource of `type` for each resource being deleted in a call, for a service that deletes one at a time per parent. | `eks-cluster` |
 | `AlsoDeleteMatching(type, theirs, ours, spare...)` | First deletes, through the driver, each resource of `type` in the region whose property at `theirs` holds a value one being deleted holds at `ours`, unless a `spare` function finds it. Either path may pass through lists. A failure there is logged and the delete goes on, and a delete that then fails names it. | `ebs-snapshot` |
 | `ThenDelete(type, theirs, ours)` | After the delete, deletes through the driver each resource of `type` in the region whose property at `theirs` holds a value a deleted resource held at `ours`, unless a resource of this type still holds it, or the driver could not read one. A failure there is logged. | `ami` |
 | `AlsoUnset(property, ours, types...)` | First removes the top-level `property` from each resource of `types` in the region that holds there a value one being deleted holds at `ours`. A failure there is logged and the delete goes on, and a delete that then fails names it. | `iam-policy` |
@@ -134,7 +131,7 @@ The options:
 | `IdentifyByName()` | Reports a resource by its name. The delete still uses the driver's ID. | `cloudformation-stack` |
 | `NameFromTag(key)` | Has `names_regex` match the tag `key`. | `egress-only-internet-gateway` |
 | `SkipUndeletable()` | Leaves out a resource the driver says AWS refuses to delete, unless `LiftProtections` can lift what blocks it. Without it, such a resource is listed and its delete fails. | `rds-parameter-group` |
-| `NamesFromReferencing(type, property, prefix, unnamed)` | Has `names_regex` match the names of the resources of `type` that name this one in `property`, each with and without `prefix`: every name must pass the exclude rules, and one the include rules. A resource none names is left out, unless `unnamed` finds its config flag set; the name rules then pass it. | `kms-customer-key` |
+| `NamesFromReferencing(type, property, prefix, unnamed)` | Has `names_regex` match the names of the resources of `type` in the same region whose `property` holds this one's cloud ID, or an ARN that ends in it, each with and without `prefix`: every name must pass the exclude rules, and one the include rules. A resource none names is left out, unless `unnamed` finds its config flag set; the name rules then pass it. | `kms-customer-key` |
 
 To prove a move, in a sandbox account:
 
