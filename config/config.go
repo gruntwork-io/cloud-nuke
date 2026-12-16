@@ -225,11 +225,6 @@ func (c Config) CheckCloudSections(clouds []string, generic []string) error {
 	return fmt.Errorf("the config has sections no resource type in this run reads: %s", strings.Join(unread, ", "))
 }
 
-// CheckSections is CheckCloudSections for an AWS run, whose generic types' keys are generic.
-func (c Config) CheckSections(generic []string) error {
-	return c.CheckCloudSections([]string{"aws"}, generic)
-}
-
 // fieldKeys holds the key of each section a field of Config names.
 var fieldKeys = sync.OnceValue(func() map[string]bool {
 	keys := map[string]bool{}

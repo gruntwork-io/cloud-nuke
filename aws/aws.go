@@ -19,7 +19,8 @@ func GetAllResources(c context.Context, query *Query, configObj config.Config, c
 	if err != nil {
 		return nil, err
 	}
-	if err := configObj.CheckSections(clouddriver.ConfigKeys(generic)); err != nil {
+	// The run reads AWS's sections, and leaves those shaped for another cloud to that cloud's run.
+	if err := configObj.CheckCloudSections([]string{"aws"}, clouddriver.ConfigKeys(generic)); err != nil {
 		return nil, err
 	}
 	configObj.AddExcludeAfterTime(query.ExcludeAfter)

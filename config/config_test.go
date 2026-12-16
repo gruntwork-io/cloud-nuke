@@ -175,9 +175,9 @@ func TestConfig_UnknownField(t *testing.T) {
 
 	c, err := GetConfig(tmpFile)
 	require.NoError(t, err)
-	err = c.CheckSections([]string{"EC2ClientVpnEndpoint"})
+	err = c.CheckCloudSections([]string{"aws"}, []string{"EC2ClientVpnEndpoint"})
 	require.ErrorContains(t, err, "BogusKey")
-	require.NoError(t, c.CheckSections([]string{"BogusKey"}))
+	require.NoError(t, c.CheckCloudSections([]string{"aws"}, []string{"BogusKey"}))
 	require.Equal(t, ".*", c.Section("BogusKey").IncludeRule.NamesRegExp[0].RE.String())
 }
 
@@ -196,11 +196,11 @@ func TestConfig_AKeyOfNoCloudsShapeFailsAtLoad(t *testing.T) {
 // generic sections, and an Azure run reads neither.
 func TestConfig_EachCloudChecksOnlyItsOwnSections(t *testing.T) {
 	c := Config{Generic: map[string]*ResourceType{"EC2ClientVpnEndpoint": {}, "GcpComputeDisk": {}}}
-	require.NoError(t, c.CheckSections([]string{"EC2ClientVpnEndpoint"}))
+	require.NoError(t, c.CheckCloudSections([]string{"aws"}, []string{"EC2ClientVpnEndpoint"}))
 	require.NoError(t, c.CheckCloudSections([]string{"gcp"}, []string{"GcpComputeDisk"}))
 	require.NoError(t, c.CheckCloudSections([]string{"azure"}, nil))
 
-	err := c.CheckSections(nil)
+	err := c.CheckCloudSections([]string{"aws"}, nil)
 	require.ErrorContains(t, err, "EC2ClientVpnEndpoint")
 	require.NotContains(t, err.Error(), "GcpComputeDisk")
 	err = c.CheckCloudSections([]string{"gcp"}, nil)
