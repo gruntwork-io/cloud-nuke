@@ -280,7 +280,8 @@ func TestASageMakerEndpointsDeleteTakesItsInferenceComponentsFirst(t *testing.T)
 
 // An IPAM's delete first releases the allocations in its pools, then deletes its pools, a child
 // before its parent, then its scopes, as cloud-nuke's own code has AWS do with a cascading delete.
-// A pool names only its scope, and an allocation only its pool. The default scopes go with the IPAM.
+// As the driver reports them, a pool names only its scope, and an allocation only its pool, so the
+// pools go by their PoolDepth, the deepest first. The default scopes go with the IPAM.
 func TestAnIPAMsDeleteTakesItsAllocationsPoolsAndScopesFirst(t *testing.T) {
 	const ipam, scope, pool, alloc = "AWS::EC2::IPAM", "AWS::EC2::IPAMScope", "AWS::EC2::IPAMPool", "AWS::EC2::IPAMAllocation"
 	i := "aws/" + ipam + "/us-east-1/ipam-1"
@@ -292,13 +293,16 @@ func TestAnIPAMsDeleteTakesItsAllocationsPoolsAndScopesFirst(t *testing.T) {
 		{ID: i, Type: ipam, Scope: "us-east-1", Deletable: true},
 		{ID: def, Type: scope, Scope: "us-east-1", NotDeletableReason: "it is its IPAM's default scope", References: refs(i, "IpamId")},
 		{ID: private, Type: scope, Scope: "us-east-1", Deletable: true, References: refs(i, "IpamId")},
-		{ID: parent, Type: pool, Scope: "us-east-1", Deletable: true, References: refs(private, "IpamScopeId")},
-		{ID: child, Type: pool, Scope: "us-east-1", Deletable: true, References: refs(private, "IpamScopeId", parent, "SourceIpamPoolId")},
-		{ID: inPublic, Type: pool, Scope: "us-east-1", Deletable: true, References: refs(def, "IpamScopeId")},
+		{ID: child, Type: pool, Scope: "us-east-1", Deletable: true, References: refs(private, "IpamScopeId"),
+			Properties: props(map[string]any{"IpamPoolId": "ipam-pool-2", "SourceIpamPoolId": "ipam-pool-1", "PoolDepth": 2})},
+		{ID: parent, Type: pool, Scope: "us-east-1", Deletable: true, References: refs(private, "IpamScopeId"),
+			Properties: props(map[string]any{"IpamPoolId": "ipam-pool-1", "PoolDepth": 1})},
+		{ID: inPublic, Type: pool, Scope: "us-east-1", Deletable: true, References: refs(def, "IpamScopeId"),
+			Properties: props(map[string]any{"IpamPoolId": "ipam-pool-3", "PoolDepth": 1})},
 		{ID: a, Type: alloc, Scope: "us-east-1", Deletable: true, References: refs(child, "IpamPoolId")},
 	})
 	nukeAll(t, r, "ipam-1")
-	require.Equal(t, [][]string{{a}, {child, inPublic}, {parent}, {private}, {i}}, clouddrivertest.DeleteCalls(t))
+	require.Equal(t, [][]string{{a}, {child}, {parent, inPublic}, {private}, {i}}, clouddrivertest.DeleteCalls(t))
 }
 
 // An IAM user's delete first deletes the virtual MFA devices the user holds, as cloud-nuke's own code
@@ -394,4 +398,66 @@ func TestAVPCsDeleteRevokesTheRulesThatLinkItsGroups(t *testing.T) {
 	})
 	nukeAll(t, r, "vpc-1")
 	require.Equal(t, [][]string{{ab, ba}, {a}, {b}, {v}}, clouddrivertest.DeleteCalls(t))
+}
+
+// A REST API's delete first deletes the base path mappings that map it, on a public custom domain
+// and on a private one, as cloud-nuke's own code does.
+func TestARestAPIsDeleteTakesItsBasePathMappingsFirst(t *testing.T) {
+	const api, mapping, mappingV2 = "AWS::ApiGateway::RestApi", "AWS::ApiGateway::BasePathMapping", "AWS::ApiGateway::BasePathMappingV2"
+	a := "aws/" + api + "/us-east-1/api-1"
+	public := "aws/" + mapping + "/us-east-1/api.example.com|v1"
+	private := "aws/" + mappingV2 + "/us-east-1/arn:aws:apigateway:us-east-1:111122223333:/domainnames/internal.example.com+abc123/basepathmappings/v1"
+	r := registered(t, "api-gateway", []clouddriver.Resource{
+		{ID: a, Type: api, Scope: "us-east-1", Name: "orders", Deletable: true},
+		{ID: public, Type: mapping, Scope: "us-east-1", Deletable: true, References: refs(a, "RestApiId")},
+		{ID: private, Type: mappingV2, Scope: "us-east-1", Deletable: true, References: refs(a, "RestApiId")},
+		{ID: "aws/" + mappingV2 + "/us-east-1/arn:aws:apigateway:us-east-1:111122223333:/domainnames/internal.example.com+abc123/basepathmappings/v2", Type: mappingV2, Scope: "us-east-1", Deletable: true},
+	})
+	nukeAll(t, r, "api-1")
+	require.Equal(t, []string{public, private, a}, clouddrivertest.Deleted(t))
+}
+
+// A VPC's delete first deletes the peering connections it accepted as well as those it requested, as
+// cloud-nuke's own code does. The driver counts only the requester's VPC as a reference, so the
+// accepter's is matched by PeerVpcId.
+func TestAVPCsDeleteTakesThePeeringConnectionsItAccepted(t *testing.T) {
+	const vpc, pcx = "AWS::EC2::VPC", "AWS::EC2::VPCPeeringConnection"
+	v, other := "aws/"+vpc+"/us-east-1/vpc-1", "aws/"+vpc+"/us-east-1/vpc-2"
+	requested, accepted := "aws/"+pcx+"/us-east-1/pcx-1", "aws/"+pcx+"/us-east-1/pcx-2"
+	r := registered(t, "vpc", []clouddriver.Resource{
+		{ID: v, Type: vpc, Scope: "us-east-1", Deletable: true, Properties: props(map[string]any{"VpcId": "vpc-1", "IsDefault": false})},
+		{ID: other, Type: vpc, Scope: "us-east-1", Deletable: true, Properties: props(map[string]any{"VpcId": "vpc-2", "IsDefault": false}),
+			Tags: map[string]string{"cloud-nuke-excluded": "true"}},
+		{ID: requested, Type: pcx, Scope: "us-east-1", Deletable: true, References: refs(v, "VpcId"), Properties: props(map[string]any{"VpcId": "vpc-1", "PeerVpcId": "vpc-2"})},
+		{ID: accepted, Type: pcx, Scope: "us-east-1", Deletable: true, References: refs(other, "VpcId"), Properties: props(map[string]any{"VpcId": "vpc-2", "PeerVpcId": "vpc-1"})},
+		{ID: "aws/" + pcx + "/us-east-1/pcx-3", Type: pcx, Scope: "us-east-1", Deletable: true, References: refs(other, "VpcId"), Properties: props(map[string]any{"VpcId": "vpc-2", "PeerVpcId": "vpc-9"})},
+	})
+	nukeAll(t, r, "vpc-1")
+	require.Equal(t, []string{requested, accepted, v}, clouddrivertest.Deleted(t))
+}
+
+// AWS deletes the Systems Manager parameter that holds a key pair's private key with the key pair,
+// which cloud-nuke's own code leaves, so a key pair whose parameter the run keeps, by its
+// cloud-nuke-excluded tag or the ssm-parameter section's rules, is left out, and so is one whose
+// parameter the driver could not read.
+func TestAKeyPairWhoseParameterTheRunKeepsIsLeftOut(t *testing.T) {
+	const keyPair, parameter = "AWS::EC2::KeyPair", "AWS::SSM::Parameter"
+	key := func(n string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + keyPair + "/us-east-1/k" + n, Type: keyPair, Scope: "us-east-1", Name: "k" + n, Deletable: true, Tags: map[string]string{},
+			Properties: props(map[string]any{"KeyName": "k" + n, "KeyPairId": "key-" + n})}
+	}
+	param := func(n string, tags map[string]string) clouddriver.Resource {
+		name := "/ec2/keypair/key-" + n
+		return clouddriver.Resource{ID: "aws/" + parameter + "/us-east-1/" + name, Type: parameter, Scope: "us-east-1", Name: name, NativeID: name, Deletable: true, Tags: tags}
+	}
+	r := registered(t, "ec2-keypairs", []clouddriver.Resource{
+		key("1"), key("2"), key("3"), key("4"), key("5"),
+		param("1", nil), param("2", map[string]string{"cloud-nuke-excluded": "true"}), param("3", map[string]string{"team": "core"}),
+		{ID: "aws/" + parameter + "/us-east-1//ec2/keypair/key-5", Type: parameter, Scope: "us-east-1", Name: "/ec2/keypair/key-5", NativeID: "/ec2/keypair/key-5",
+			ReadError: &clouddriver.Error{Kind: "accessDenied", Message: "denied"}},
+	})
+	cfg := config.Config{SSMParameter: config.ResourceType{ExcludeRule: config.FilterRule{Tags: map[string]config.Expression{"team": {RE: *regexp.MustCompile("^core$")}}}}}
+	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, []string{"key-1", "key-4"}, ids)
 }

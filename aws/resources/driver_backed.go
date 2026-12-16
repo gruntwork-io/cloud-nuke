@@ -78,6 +78,8 @@ type driverOptions struct {
 	unset []unset
 	// tagsFrom, when set, gives a resource the tags of the resource of another type it names.
 	tagsFrom *tagsFrom
+	// cascade, when set, leaves out a resource whose delete takes one the run keeps.
+	cascade *cascadeKept
 	// keep holds each rule a resource's properties must meet to be listed.
 	keep []func(clouddriver.Resource) bool
 	// namesFrom, when set, names a resource by the resources of another type that name it.
@@ -93,7 +95,7 @@ type namesFrom struct {
 // includeProperties reports whether a list must ask for each resource's properties, which an option reads.
 func (o driverOptions) includeProperties() bool {
 	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != "" || o.vpcProp != "" ||
-		len(o.before) > 0 || len(o.after) > 0 || len(o.unset) > 0 || o.tagsFrom != nil
+		len(o.before) > 0 || len(o.after) > 0 || len(o.unset) > 0 || o.tagsFrom != nil || o.cascade != nil
 }
 
 // AlsoList lists each of driverTypes too, as resources of the same cloud-nuke type, as cloud-nuke's
@@ -478,6 +480,69 @@ func SkipWhenTagKey(key string) DriverBackedOption {
 	}
 }
 
+// cascadeKept is what SkipWhenCascadeKept judges a resource by: the resource of driverType named
+// prefix and the resource's property at path, by the name and tag rules of the section that section
+// picks from the run's config.
+type cascadeKept struct {
+	driverType, prefix, path string
+	section                  func(config.Config) config.ResourceType
+}
+
+// SkipWhenCascadeKept leaves out a resource whose delete AWS cascades to the resource of driverType
+// named prefix and the resource's property at path, when the run keeps that one: when it carries the
+// cloud-nuke-excluded tag, or the name and tag rules of the config section that section picks leave
+// it out. AWS deletes a key pair's private key, which it keeps in the Systems Manager parameter
+// /ec2/keypair/<KeyPairId>, with the key pair, where cloud-nuke's own code leaves the parameter. A
+// resource whose cascade the driver could not read is left out with a warning.
+func SkipWhenCascadeKept(driverType, prefix, path string, section func(config.Config) config.ResourceType) DriverBackedOption {
+	return func(o *driverOptions) { o.cascade = &cascadeKept{driverType, prefix, path, section} }
+}
+
+// cascaded indexes the resources of o.cascade's type in region by name and identifier, or is nil
+// when o has no cascade rule.
+func (o driverOptions) cascaded(ctx context.Context, d *clouddriver.Client, region string) (map[string]clouddriver.Resource, error) {
+	if o.cascade == nil {
+		return nil, nil
+	}
+	found, unread, err := d.List(ctx, o.cascade.driverType, []string{region}, false)
+	if err = listErr(unread, err); err != nil {
+		return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what deletes take with them: %w", o.cascade.driverType, region, err)
+	}
+	out := map[string]clouddriver.Resource{}
+	for _, r := range found {
+		for _, key := range []string{r.Name, r.NativeID} {
+			if key != "" {
+				out[key] = r
+			}
+		}
+	}
+	return out, nil
+}
+
+// keptCascade says why one is left out when its delete takes a resource of cascaded that the run
+// keeps by section's rules, or that the driver could not read, which unread then reports; why is ""
+// when there is none.
+func (o driverOptions) keptCascade(one clouddriver.Resource, cascaded map[string]clouddriver.Resource, section config.ResourceType) (why string, unread bool) {
+	for _, v := range propertyValues(one, o.cascade.path) {
+		dep, ok := cascaded[o.cascade.prefix+v]
+		if !ok || v == "" {
+			continue
+		}
+		name := cmp.Or(dep.Name, dep.NativeID)
+		if dep.ReadError != nil {
+			return fmt.Sprintf("its delete takes %s, which the cloud driver could not read: %v", name, dep.ReadError), true
+		}
+		tags := dep.Tags
+		if tags == nil {
+			tags = map[string]string{}
+		}
+		if !passesNameAndTagRules(section, aws.String(name), tags) {
+			return fmt.Sprintf("its delete takes %s, which the run keeps", name), false
+		}
+	}
+	return "", false
+}
+
 // SkipWhenTagged leaves out a resource whose tag key has value, as cloud-nuke's own code leaves out
 // an AMI AWS manages.
 func SkipWhenTagged(key, value string) DriverBackedOption {
@@ -588,24 +653,22 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 	}
 	st := &driverState{}
 	defaultOnly, unnamed := false, false
+	// cascadeSection is the section whose rules say what a cascade must not take.
+	var cascadeSection config.ResourceType
 	configGetter := r.GetAndSetResourceConfig
-	if o.defaultOnly != nil || o.namesFrom != nil && o.namesFrom.unnamed != nil {
+	if o.defaultOnly != nil || o.namesFrom != nil && o.namesFrom.unnamed != nil || o.cascade != nil {
 		configGetter = func(c config.Config) config.ResourceType {
 			defaultOnly = o.defaultOnly != nil && o.defaultOnly(c)
 			unnamed = o.namesFrom != nil && o.namesFrom.unnamed != nil && o.namesFrom.unnamed(c)
+			if o.cascade != nil {
+				cascadeSection = o.cascade.section(c)
+			}
 			return r.GetAndSetResourceConfig(c)
 		}
 	}
-	covers := slices.Concat([]string{driverType}, o.alsoList, o.also, o.alsoAll)
-	for _, m := range slices.Concat(o.before, o.after) {
-		covers = append(covers, m.driverType)
-	}
-	for _, u := range o.unset {
-		covers = append(covers, u.types...)
-	}
-	if o.tagsFrom != nil {
-		covers = append(covers, o.tagsFrom.parentType)
-	}
+	// Only what the type lists as its own counts: a type it deletes along with those keeps its
+	// generic type, so one of its resources left on its own is still deleted.
+	covers := slices.Concat([]string{driverType}, o.alsoList)
 	return &driverResource{covers: covers, AwsResourceAdapter: &AwsResourceAdapter[*clouddriver.Client]{Resource: &resource.Resource[*clouddriver.Client]{
 		ResourceTypeName: r.ResourceName(),
 		// The driver takes at most 100 IDs in one delete and refuses a larger call whole.
@@ -651,6 +714,10 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				return nil, err
 			}
 			parents, err := o.parents(ctx, d, scope.Region)
+			if err != nil {
+				return nil, err
+			}
+			cascaded, err := o.cascaded(ctx, d, scope.Region)
 			if err != nil {
 				return nil, err
 			}
@@ -700,6 +767,15 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				}
 				if slices.ContainsFunc(o.keep, func(keep func(clouddriver.Resource) bool) bool { return !keep(one) }) {
 					continue
+				}
+				if o.cascade != nil {
+					if why, unread := o.keptCascade(one, cascaded, cascadeSection); unread {
+						logging.Warnf("Skipping %s: %s", ident, why)
+						continue
+					} else if why != "" {
+						logging.Debugf("Skipping %s: %s", ident, why)
+						continue
+					}
 				}
 				if o.defaultProp != "" {
 					v := one.Property(o.defaultProp)
@@ -780,8 +856,8 @@ type driverResource struct {
 	covers []string
 }
 
-// DriverTypes are the driver types the resource type lists, or deletes along with what it lists,
-// which no generic resource type takes as well.
+// DriverTypes are the driver types whose resources the resource type lists as its own, which no
+// generic resource type takes as well. A type it only deletes along with those is not one of them.
 func (d *driverResource) DriverTypes() []string { return d.covers }
 
 // name is what the config's names_regex matches for one: the value of the tag o names, if o names

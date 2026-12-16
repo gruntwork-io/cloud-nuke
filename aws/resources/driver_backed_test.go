@@ -893,7 +893,7 @@ func TestAlsoDeleteAllOfDeletesEveryMemberBeforeTheSession(t *testing.T) {
 		{ID: m("us-east-1", "777788889999"), Type: member, Scope: "us-east-1", Deletable: true},
 		{ID: m("us-west-2", "444455556666"), Type: member, Scope: "us-west-2", Deletable: true},
 	}, NewMacieMember(), session, IdentifyByProperty("Status"), NoName(), AlsoDeleteAllOf(member))
-	require.Equal(t, []string{session, member}, r.(interface{ DriverTypes() []string }).DriverTypes(), "no generic type takes the members")
+	require.Equal(t, []string{session}, r.(interface{ DriverTypes() []string }).DriverTypes(), "the members are only deleted along with the session, not listed as its own")
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"ENABLED"}, ids)
@@ -1179,7 +1179,7 @@ func TestTagsFromParentFiltersOnTheParentsTags(t *testing.T) {
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{arn("app") + ":1", arn("app") + ":2"}, ids)
-	require.Contains(t, r.(interface{ DriverTypes() []string }).DriverTypes(), layer, "no generic type takes the layers")
+	require.Equal(t, []string{version}, r.(interface{ DriverTypes() []string }).DriverTypes(), "the layers lend their tags, and are not listed as its own")
 }
 
 // A delete never names one driver ID twice, which the driver refuses whole: an identifier the run
