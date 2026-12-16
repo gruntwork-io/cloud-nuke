@@ -969,27 +969,31 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 func awsLister(list func(context.Context, *clouddriver.Client, resource.Scope, config.ResourceType) ([]*string, error)) func(context.Context, *clouddriver.Client, resource.Scope, config.ResourceType) ([]*string, error) {
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
 		ids, err := list(ctx, d, scope, cfg)
-		return ids, awsError(err, 0)
+		return ids, awsError(err, deleteLimit{})
 	}
 }
 
 // awsError is err, an error a driver call answered, as cloud-nuke's AWS error checks read it, for a
-// delete whose call had timeout to finish, or 0 for one that had none or for any other call. A delete
-// the timeout ended once AWS had it, timedOut, says what cloud-nuke's own code says of a wait that
-// ran out, which warns, and a later round sends it again; one the timeout ended before the driver
-// started it, cancelled, fails as any other error. Any other driver error reads as an AWS API error:
-// a throttle as ThrottlingException, so the run pauses; else under the AWS code the driver read, so a
-// code cloud-nuke's own code warns of, such as DependencyViolation, warns, and one it fails on, such
-// as TrafficPolicyInUse or DeleteConflict, fails, whatever kind the driver sorted it into; and with
-// no code, a dependency as DependencyViolation, which warns, and any other under its kind. An error
-// the driver did not sort, nil among them, stays as it is.
-func awsError(err error, timeout time.Duration) error {
+// delete whose call had limit to finish, or none for one that had none or for any other call. A delete
+// the limit ended once AWS had it, timedOut, says what cloud-nuke's own code says of a wait that ran
+// out: where the limit warns, what an AWS SDK waiter says, which warns, and else that it was not
+// deleted in time, which fails; either way a later round sends it again. One the limit ended before
+// the driver started it, cancelled, fails as any other error. Any other driver error reads as an AWS
+// API error: a throttle as ThrottlingException, so the run pauses; else under the AWS code the driver
+// read, so a code cloud-nuke's own code warns of, such as DependencyViolation, warns, and one it
+// fails on, such as TrafficPolicyInUse or DeleteConflict, fails, whatever kind the driver sorted it
+// into; and with no code, a dependency as DependencyViolation, which warns, and any other under its
+// kind. An error the driver did not sort, nil among them, stays as it is.
+func awsError(err error, limit deleteLimit) error {
 	var e *clouddriver.Error
 	if !errors.As(err, &e) || e == nil {
 		return err
 	}
-	if e.Kind == "timedOut" && timeout > 0 {
-		return fmt.Errorf("exceeded max wait time of %s: %w", timeout, err)
+	if e.Kind == "timedOut" && limit.after > 0 {
+		if limit.warns {
+			return fmt.Errorf("exceeded max wait time of %s: %w", limit.after, err)
+		}
+		return &driverAPIError{err: fmt.Errorf("not deleted within %s: %w", limit.after, err), code: e.Kind, message: e.Message}
 	}
 	code := e.CloudCode
 	switch {
@@ -1185,7 +1189,7 @@ func (o driverOptions) nuker(st *driverState, driverType string) resource.NukerF
 	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
 		results := nuke(ctx, d, scope, resourceType, identifiers)
 		for i, res := range results {
-			results[i].Error = awsError(res.Error, deleteTimeout(st.known.Listed(res.Identifier).Type))
+			results[i].Error = awsError(res.Error, deleteLimits[st.known.Listed(res.Identifier).Type])
 		}
 		return results
 	}
@@ -1199,7 +1203,7 @@ func (o driverOptions) nuker(st *driverState, driverType string) resource.NukerF
 func (o driverOptions) deleter(st *driverState, driverType string) resource.NukerFunc[*clouddriver.Client] {
 	// The type's own resources go first, then those of each type AlsoList names, in its order.
 	nuke := st.known.NukerWith(func(typ string) clouddriver.DeleteOptions {
-		return clouddriver.DeleteOptions{Lift: o.lift, Timeout: deleteTimeout(typ)}
+		return clouddriver.DeleteOptions{Lift: o.lift, Timeout: deleteLimits[typ].after}
 	}, append([]string{driverType}, o.alsoList...)...)
 	if len(o.also) == 0 && len(o.alsoAll) == 0 && len(o.before) == 0 && len(o.after) == 0 && len(o.unset) == 0 {
 		return nuke
@@ -1353,80 +1357,87 @@ func goesOnlyWithAnother(r clouddriver.Resource) bool {
 	return strings.Contains(r.NotDeletableReason, "only with")
 }
 
-// deleteTimeouts are how long a delete call of each driver type may take, for the types whose
-// resources cloud-nuke's own code waits a bounded time to go: as long as it waits, and at least
-// DefaultWaitTimeout, since a delete through Cloud Control takes longer than the service's own. A type
-// it never waits for, or waits for without end, is not listed, and neither is one whose delete first
-// empties it, as of an S3 bucket's objects, an ECR repository's images or a Backup vault's recovery
-// points, which may take any time: the driver waits until AWS finishes those.
-var deleteTimeouts = map[string]time.Duration{
-	"AWS::AutoScaling::AutoScalingGroup":                 DefaultWaitTimeout,
-	"AWS::CloudFront::Distribution":                      cloudfrontDistributionDeployWaitTimeout,
-	"AWS::DocDB::DBCluster":                              DefaultWaitTimeout,
-	"AWS::DocDB::DBInstance":                             10 * time.Minute,
-	"AWS::DocDB::GlobalCluster":                          globalClusterWaitTimeout,
-	"AWS::DynamoDB::Table":                               10 * time.Minute,
-	"AWS::EC2::Instance":                                 DefaultWaitTimeout,
-	"AWS::EC2::NatGateway":                               DefaultWaitTimeout,
-	"AWS::EC2::TransitGatewayAttachment":                 DefaultWaitTimeout,
-	"AWS::EC2::TransitGatewayConnect":                    DefaultWaitTimeout,
-	"AWS::EC2::TransitGatewayVpcAttachment":              DefaultWaitTimeout,
-	"AWS::EC2::VPCEndpoint":                              DefaultWaitTimeout,
-	"AWS::EC2::Volume":                                   DefaultWaitTimeout,
-	"AWS::EFS::MountTarget":                              DefaultWaitTimeout,
-	"AWS::EKS::Cluster":                                  eksWaitTimeout,
-	"AWS::EKS::FargateProfile":                           eksWaitTimeout,
-	"AWS::EKS::Nodegroup":                                eksWaitTimeout,
-	"AWS::ElastiCache::CacheCluster":                     DefaultWaitTimeout,
-	"AWS::ElastiCache::ReplicationGroup":                 DefaultWaitTimeout,
-	"AWS::ElasticLoadBalancing::LoadBalancer":            DefaultWaitTimeout,
-	"AWS::ElasticLoadBalancingV2::LoadBalancer":          DefaultWaitTimeout,
-	"AWS::IAM::ServiceLinkedRole":                        DefaultWaitTimeout,
-	"AWS::Neptune::DBCluster":                            DefaultWaitTimeout,
-	"AWS::Neptune::DBInstance":                           10 * time.Minute,
-	"AWS::Neptune::GlobalCluster":                        globalClusterWaitTimeout,
-	"AWS::OpenSearchService::Domain":                     20 * time.Minute,
-	"AWS::RDS::DBCluster":                                DefaultWaitTimeout,
-	"AWS::RDS::DBInstance":                               10 * time.Minute,
-	"AWS::RDS::GlobalCluster":                            globalClusterWaitTimeout,
-	"AWS::Redshift::Cluster":                             DefaultWaitTimeout,
-	"AWS::SageMaker::App":                                sageMakerMaxWaitTime,
-	"AWS::SageMaker::Domain":                             sageMakerMaxWaitTime,
-	"AWS::SageMaker::InferenceComponent":                 sageMakerMaxWaitTime,
-	"AWS::SageMaker::MlflowTrackingServer":               sageMakerMaxWaitTime,
-	"AWS::SageMaker::NotebookInstance":                   notebookStopWaitDuration + notebookDeleteWaitDuration,
-	"AWS::SageMaker::Space":                              sageMakerMaxWaitTime,
-	"AWS::SageMaker::UserProfile":                        sageMakerMaxWaitTime,
-	"AWS::ServiceDiscovery::Instance":                    DefaultWaitTimeout,
-	"AWS::VpcLattice::ServiceNetworkResourceAssociation": DefaultWaitTimeout,
-	"AWS::VpcLattice::ServiceNetworkServiceAssociation":  DefaultWaitTimeout,
-	"AWS::VpcLattice::ServiceNetworkVpcAssociation":      DefaultWaitTimeout,
+// deleteLimit is how long a delete call of a driver type may take, and whether a delete still running
+// then warns or fails.
+type deleteLimit struct {
+	after time.Duration
+	// warns is set where cloud-nuke's own code waits with an AWS SDK waiter, whose "exceeded max wait
+	// time" warns, and unset where its own polling ends in an error of its own, which fails.
+	warns bool
+}
+
+// warnsAfter is a limit of d whose timeout warns, failsAfter one whose timeout fails.
+func warnsAfter(d time.Duration) deleteLimit { return deleteLimit{after: d, warns: true} }
+func failsAfter(d time.Duration) deleteLimit { return deleteLimit{after: d} }
+
+// deleteLimits are how long a delete call of each driver type may take, for the types whose resources
+// cloud-nuke's own code waits a bounded time to go: as long as it waits, and at least
+// DefaultWaitTimeout, since a delete through Cloud Control takes longer than the service's own. A
+// delete still running then warns or fails as that wait does when it runs out. A type it never waits
+// for, or waits for without end, is not listed, and neither is one whose delete first empties it, as
+// of an S3 bucket's objects, an ECR repository's images or a Backup vault's recovery points, which may
+// take any time: the driver waits until AWS finishes those.
+var deleteLimits = map[string]deleteLimit{
+	"AWS::AutoScaling::AutoScalingGroup":                 warnsAfter(DefaultWaitTimeout),
+	"AWS::CloudFront::Distribution":                      warnsAfter(cloudfrontDistributionDeployWaitTimeout),
+	"AWS::DocDB::DBCluster":                              warnsAfter(DefaultWaitTimeout),
+	"AWS::DocDB::DBInstance":                             warnsAfter(10 * time.Minute),
+	"AWS::DocDB::GlobalCluster":                          failsAfter(globalClusterWaitTimeout),
+	"AWS::DynamoDB::Table":                               warnsAfter(10 * time.Minute),
+	"AWS::EC2::Instance":                                 warnsAfter(DefaultWaitTimeout),
+	"AWS::EC2::NatGateway":                               failsAfter(DefaultWaitTimeout),
+	"AWS::EC2::TransitGatewayAttachment":                 failsAfter(DefaultWaitTimeout),
+	"AWS::EC2::TransitGatewayConnect":                    failsAfter(DefaultWaitTimeout),
+	"AWS::EC2::TransitGatewayVpcAttachment":              failsAfter(DefaultWaitTimeout),
+	"AWS::EC2::VPCEndpoint":                              failsAfter(DefaultWaitTimeout),
+	"AWS::EC2::Volume":                                   warnsAfter(DefaultWaitTimeout),
+	"AWS::EFS::MountTarget":                              failsAfter(DefaultWaitTimeout),
+	"AWS::EKS::Cluster":                                  warnsAfter(eksWaitTimeout),
+	"AWS::EKS::FargateProfile":                           warnsAfter(eksWaitTimeout),
+	"AWS::EKS::Nodegroup":                                warnsAfter(eksWaitTimeout),
+	"AWS::ElastiCache::CacheCluster":                     warnsAfter(DefaultWaitTimeout),
+	"AWS::ElastiCache::ReplicationGroup":                 warnsAfter(DefaultWaitTimeout),
+	"AWS::ElasticLoadBalancing::LoadBalancer":            failsAfter(DefaultWaitTimeout),
+	"AWS::ElasticLoadBalancingV2::LoadBalancer":          warnsAfter(DefaultWaitTimeout),
+	"AWS::IAM::ServiceLinkedRole":                        failsAfter(DefaultWaitTimeout),
+	"AWS::Neptune::DBCluster":                            warnsAfter(DefaultWaitTimeout),
+	"AWS::Neptune::DBInstance":                           warnsAfter(10 * time.Minute),
+	"AWS::Neptune::GlobalCluster":                        failsAfter(globalClusterWaitTimeout),
+	"AWS::OpenSearchService::Domain":                     failsAfter(20 * time.Minute),
+	"AWS::RDS::DBCluster":                                warnsAfter(DefaultWaitTimeout),
+	"AWS::RDS::DBInstance":                               warnsAfter(10 * time.Minute),
+	"AWS::RDS::GlobalCluster":                            failsAfter(globalClusterWaitTimeout),
+	"AWS::Redshift::Cluster":                             warnsAfter(DefaultWaitTimeout),
+	"AWS::SageMaker::App":                                failsAfter(sageMakerMaxWaitTime),
+	"AWS::SageMaker::Domain":                             failsAfter(sageMakerMaxWaitTime),
+	"AWS::SageMaker::InferenceComponent":                 failsAfter(sageMakerMaxWaitTime),
+	"AWS::SageMaker::MlflowTrackingServer":               failsAfter(sageMakerMaxWaitTime),
+	"AWS::SageMaker::NotebookInstance":                   warnsAfter(notebookStopWaitDuration + notebookDeleteWaitDuration),
+	"AWS::SageMaker::Space":                              failsAfter(sageMakerMaxWaitTime),
+	"AWS::SageMaker::UserProfile":                        failsAfter(sageMakerMaxWaitTime),
+	"AWS::ServiceDiscovery::Instance":                    failsAfter(DefaultWaitTimeout),
+	"AWS::VpcLattice::ServiceNetworkResourceAssociation": failsAfter(DefaultWaitTimeout),
+	"AWS::VpcLattice::ServiceNetworkServiceAssociation":  failsAfter(DefaultWaitTimeout),
+	"AWS::VpcLattice::ServiceNetworkVpcAssociation":      failsAfter(DefaultWaitTimeout),
 }
 
 // globalClusterWaitTimeout is how long cloud-nuke's own code waits for an RDS, DocumentDB or Neptune
 // global cluster to go: 90 checks 10 seconds apart.
 const globalClusterWaitTimeout = 15 * time.Minute
 
-// deleteTimeout is how long a delete call of driverType may take, as deleteTimeouts says, or 0 for no
-// limit. A delete still running then warns, as a wait that runs out does, and a later round tries it
-// again.
-func deleteTimeout(driverType string) time.Duration {
-	return deleteTimeouts[driverType]
-}
-
 // delete deletes calls, resources that go with those being deleted, in turn, and logs what it deletes
 // and what it cannot, which it blames on what goesWith names for each.
 func (p *pass) delete(ctx context.Context, calls [][]clouddriver.Resource, goesWith map[string][]string) {
 	failed := clouddriver.DeleteInTurn(ctx, p.d, calls, func(typ string) clouddriver.DeleteOptions {
-		return clouddriver.DeleteOptions{Timeout: deleteTimeout(typ)}
+		return clouddriver.DeleteOptions{Timeout: deleteLimits[typ].after}
 	})
 	gone := map[string]bool{}
 	for _, call := range calls {
 		for _, r := range call {
 			with := strings.Join(goesWith[r.ID], ", ")
-			if err := awsError(failed[r.ID], deleteTimeout(r.Type)); err != nil {
-				logging.Warnf("Could not delete %s, which goes with %s: %v", r.ID, with, err)
-				p.blame(goesWith[r.ID], "%s was not deleted: %v", r.ID, err)
+			if err := failed[r.ID]; err != nil {
+				logging.Warnf("Could not delete %s, which goes with %s: %v", r.ID, with, awsError(err, deleteLimits[r.Type]))
+				p.blame(goesWith[r.ID], "%s was not deleted: %s", r.ID, causeOf(err, r.Type))
 				continue
 			}
 			gone[r.ID] = true
@@ -1434,6 +1445,19 @@ func (p *pass) delete(ctx context.Context, calls [][]clouddriver.Resource, goesW
 		}
 	}
 	p.lists.drop(gone)
+}
+
+// causeOf says why a resource of driverType that goes with others was not deleted, as err, the
+// driver's answer, has it, for the error of their delete should it fail too: in the driver's own
+// words, and, for a delete its limit ended once AWS had it, how long it ran. It never says what
+// awsError says of such a delete, since util.IsWarningError matches "exceeded max wait time" anywhere
+// in an error's text, and only a resource's own error may decide whether its failure warns.
+func causeOf(err error, driverType string) string {
+	var e *clouddriver.Error
+	if limit := deleteLimits[driverType].after; errors.As(err, &e) && e != nil && e.Kind == "timedOut" && limit > 0 {
+		return fmt.Sprintf("its delete was still running when its limit of %s ran out: %v", limit, err)
+	}
+	return err.Error()
 }
 
 // idsOf is the driver ID of each of rs.
@@ -2012,7 +2036,7 @@ func (o driverOptions) refusing(st *driverState, nuke resource.NukerFunc[*cloudd
 		var send []*string
 		for _, ident := range identifiers {
 			if err := refused[aws.ToString(ident)]; err != nil {
-				err = awsError(err, 0)
+				err = awsError(err, deleteLimit{})
 				logging.Debugf("Not deleting %s: %v", aws.ToString(ident), err)
 				results = append(results, resource.NukeResult{Identifier: aws.ToString(ident), Error: err})
 				continue

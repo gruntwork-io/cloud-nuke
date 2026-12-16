@@ -1069,7 +1069,7 @@ func TestADeleteMayRunAsLongAsCloudNukesOwnCodeWaits(t *testing.T) {
 	results, err := r.Nuke(context.Background(), listAll(t, r))
 	require.NoError(t, err)
 	require.Equal(t, []int{1800, 1800}, clouddrivertest.DeleteTimeouts(t))
-	require.ErrorContains(t, results[0].Error, "was not deleted: exceeded max wait time of 30m0s: timedOut")
+	require.ErrorContains(t, results[0].Error, "was not deleted: its delete was still running when its limit of 30m0s ran out: timedOut")
 
 	const instance = "AWS::EC2::Instance"
 	r = driverBacked(t, []clouddriver.Resource{
@@ -1609,12 +1609,13 @@ func TestRefuseWhileHeldFailsWhatAResourceAnywhereStillHolds(t *testing.T) {
 // A driver's error reads as the AWS error cloud-nuke's own checks know. AWS's own code decides
 // whether it warns, so a dependency AWS calls DeleteConflict or TrafficPolicyInUse fails, as it does
 // through cloud-nuke's own code, and one with no code warns as DependencyViolation does. A throttle
-// pauses the run. A delete the timeout ended once AWS had it warns as a wait that ran out does; one it
-// ended before it began fails.
+// pauses the run. A delete the limit ended once AWS had it warns where the limit warns, as an AWS SDK
+// waiter that ran out does, and fails where it fails, as cloud-nuke's own polling does; one it ended
+// before it began fails.
 func TestADriverErrorReadsAsTheAWSErrorCloudNukesChecksKnow(t *testing.T) {
 	for _, c := range []struct {
 		err              *clouddriver.Error
-		timeout          time.Duration
+		limit            deleteLimit
 		warns, throttles bool
 	}{
 		{err: &clouddriver.Error{Kind: "dependencyViolation", Message: "in use"}, warns: true},
@@ -1627,18 +1628,20 @@ func TestADriverErrorReadsAsTheAWSErrorCloudNukesChecksKnow(t *testing.T) {
 		{err: &clouddriver.Error{Kind: "accessDenied", CloudCode: "AccessDeniedException", Message: "with an explicit deny in a service control policy"}, warns: true},
 		{err: &clouddriver.Error{Kind: "accessDenied", CloudCode: "AccessDenied", Message: "with an explicit deny in a service control policy"}},
 		{err: &clouddriver.Error{Kind: "notDeletable", Message: "it is protected"}},
-		{err: &clouddriver.Error{Kind: "timedOut"}, timeout: 5 * time.Minute, warns: true},
-		{err: &clouddriver.Error{Kind: "cancelled"}, timeout: 5 * time.Minute},
+		{err: &clouddriver.Error{Kind: "timedOut"}, limit: warnsAfter(5 * time.Minute), warns: true},
+		{err: &clouddriver.Error{Kind: "timedOut"}, limit: failsAfter(15 * time.Minute)},
+		{err: &clouddriver.Error{Kind: "timedOut"}},
+		{err: &clouddriver.Error{Kind: "cancelled"}, limit: warnsAfter(5 * time.Minute)},
 	} {
-		err := awsError(fmt.Errorf("deleting: %w", c.err), c.timeout)
+		err := awsError(fmt.Errorf("deleting: %w", c.err), c.limit)
 		require.Equal(t, c.warns, util.IsWarningError(err), "%+v warns", *c.err)
 		require.Equal(t, c.throttles, util.IsThrottlingError(err), "%+v throttles", *c.err)
 		var kept *clouddriver.Error
 		require.ErrorAs(t, err, &kept, "the driver's own error is kept")
 	}
-	require.NoError(t, awsError(nil, time.Minute))
+	require.NoError(t, awsError(nil, warnsAfter(time.Minute)))
 	plain := errors.New("not the driver's")
-	require.Equal(t, plain, awsError(plain, time.Minute))
+	require.Equal(t, plain, awsError(plain, warnsAfter(time.Minute)))
 }
 
 // A list's error reads as an AWS error too, so a type the run cannot list fails as cloud-nuke's own

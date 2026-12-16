@@ -509,3 +509,59 @@ func TestWhatTheDriversDeleteWouldDetachFirstIsNotSent(t *testing.T) {
 		})
 	}
 }
+
+// A delete through the driver that its limit ended once AWS had it warns only where cloud-nuke's own
+// code's wait warns: where an AWS SDK waiter runs out, as for an EC2 instance, and not where its own
+// polling ends in an error of its own, as for a global database, a NAT gateway, a classic load
+// balancer or an OpenSearch domain, which fail.
+func TestATimedOutDeleteWarnsOnlyWhereCloudNukesOwnWaitWarns(t *testing.T) {
+	for name, c := range map[string]struct {
+		fixture clouddriver.Resource
+		warns   bool
+	}{
+		"ec2": {clouddriver.Resource{ID: "aws/AWS::EC2::Instance/us-east-1/i-1/slow", Type: "AWS::EC2::Instance", Scope: "us-east-1",
+			Properties: props(map[string]any{"State": map[string]any{"Name": "running"}})}, true},
+		"rds-global-cluster": {clouddriver.Resource{ID: "aws/AWS::RDS::GlobalCluster/global/g-1/slow", Type: "AWS::RDS::GlobalCluster", Scope: "global",
+			Properties: props(map[string]any{"GlobalClusterIdentifier": "g-1"})}, false},
+		"nat-gateway":       {clouddriver.Resource{ID: "aws/AWS::EC2::NatGateway/us-east-1/nat-1/slow", Type: "AWS::EC2::NatGateway", Scope: "us-east-1"}, false},
+		"elb":               {clouddriver.Resource{ID: "aws/AWS::ElasticLoadBalancing::LoadBalancer/us-east-1/lb-1/slow", Type: "AWS::ElasticLoadBalancing::LoadBalancer", Scope: "us-east-1"}, false},
+		"opensearch-domain": {clouddriver.Resource{ID: "aws/AWS::OpenSearchService::Domain/us-east-1/d-1/slow", Type: "AWS::OpenSearchService::Domain", Scope: "us-east-1"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.fixture.Deletable, c.fixture.Tags = true, map[string]string{}
+			r := registered(t, name, []clouddriver.Resource{c.fixture})
+			ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+			require.NoError(t, err)
+			require.Len(t, ids, 1)
+			results, _ := r.Nuke(context.Background(), ids)
+			require.Len(t, results, 1)
+			require.ErrorContains(t, results[0].Error, "timedOut")
+			require.Equal(t, c.warns, util.IsWarningError(results[0].Error))
+		})
+	}
+}
+
+// Only a resource's own error decides whether its failed delete warns. An EKS cluster, or an EFS file
+// system, whose delete the driver never began fails, though its error also names a node group, or a
+// mount target, that went first and ran out of time.
+func TestWhatWentFirstNeverMakesAFailedDeleteWarn(t *testing.T) {
+	for name, c := range map[string]struct {
+		main, first, property, limit string
+	}{
+		"eks-cluster": {"AWS::EKS::Cluster", "AWS::EKS::Nodegroup", "ClusterName", "30m0s"},
+		"efs":         {"AWS::EFS::FileSystem", "AWS::EFS::MountTarget", "FileSystemId", "5m0s"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			main := clouddriver.Resource{ID: "aws/" + c.main + "/us-east-1/a-1/cancelled", Type: c.main, Scope: "us-east-1", Deletable: true, Tags: map[string]string{}}
+			first := clouddriver.Resource{ID: "aws/" + c.first + "/us-east-1/b-1/slow", Type: c.first, Scope: "us-east-1", Deletable: true, Tags: map[string]string{},
+				References: refs(main.ID, c.property)}
+			r := registered(t, name, []clouddriver.Resource{main, first})
+			ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+			require.NoError(t, err)
+			results, _ := r.Nuke(context.Background(), ids)
+			require.Len(t, results, 1)
+			require.False(t, util.IsWarningError(results[0].Error))
+			require.ErrorContains(t, results[0].Error, first.ID+" was not deleted: its delete was still running when its limit of "+c.limit+" ran out")
+		})
+	}
+}
