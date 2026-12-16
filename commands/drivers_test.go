@@ -3,6 +3,7 @@ package commands
 import (
 	"flag"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gruntwork-io/cloud-nuke/clouddriver/clouddrivertest"
@@ -41,11 +42,14 @@ func TestEachCommandAsksForTheLevelsItNeeds(t *testing.T) {
 	}
 }
 
-// A command stops the cloud drivers it opened before it exits.
+// A command stops the cloud drivers it opened before it exits. It writes JSON to a file, since the
+// table output's spinner races with the scan it reports on.
 func TestAGCPCommandStopsItsDrivers(t *testing.T) {
 	t.Setenv("DISABLE_TELEMETRY", "true")
 	clouddrivertest.Use(t, "gcp", nil)
 	app := CreateCli("test")
-	require.NoError(t, app.Run([]string{"cloud-nuke", "inspect-gcp", "--project-id", "commands-test", "--resource-type", "gcp-pubsub-topic"}))
+	output := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, app.Run([]string{"cloud-nuke", "inspect-gcp", "--project-id", "commands-test", "--resource-type", "gcp-pubsub-topic",
+		"--" + FlagOutputFormat, "json", "--" + FlagOutputFile, output}))
 	require.Equal(t, 1, clouddrivertest.Stopped(t))
 }
