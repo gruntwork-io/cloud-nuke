@@ -356,19 +356,157 @@ func TestAnIAMPolicysDeleteRemovesItAsAPermissionsBoundaryFirst(t *testing.T) {
 }
 
 // A security group's delete first terminates the instances that use it, after releasing their
-// Elastic IPs, as cloud-nuke's own code does.
+// Elastic IPs, as cloud-nuke's own code does. A run that does not delete eip leaves the addresses, and
+// still terminates the instances.
 func TestASecurityGroupsDeleteTerminatesTheInstancesThatUseItFirst(t *testing.T) {
 	const sg, instance, eip = "AWS::EC2::SecurityGroup", "AWS::EC2::Instance", "AWS::EC2::EIP"
 	g := "aws/" + sg + "/us-east-1/sg-1"
 	vm, address := "aws/"+instance+"/us-east-1/i-1", "aws/"+eip+"/us-east-1/1.2.3.4|eipalloc-1"
-	r := registered(t, "security-group", []clouddriver.Resource{
+	fixtures := []clouddriver.Resource{
 		{ID: g, Type: sg, Scope: "us-east-1", Name: "web", Deletable: true},
-		{ID: vm, Type: instance, Scope: "us-east-1", Deletable: true, References: refs(g, "SecurityGroupIds")},
+		{ID: vm, Type: instance, Scope: "us-east-1", Deletable: true, References: refs(g, "SecurityGroupIds"), Properties: props(map[string]any{"VpcId": "vpc-def"})},
 		{ID: "aws/" + instance + "/us-east-1/i-2", Type: instance, Scope: "us-east-1", Deletable: true},
-		{ID: address, Type: eip, Scope: "us-east-1", Deletable: true, References: refs(vm, "InstanceId")},
+		{ID: address, Type: eip, Scope: "us-east-1", Deletable: true, References: refs(vm, "InstanceId"), Properties: props(map[string]any{"AllocationId": "eipalloc-1", "InstanceId": "i-1"})},
+		{ID: "aws/AWS::EC2::VPC/us-east-1/vpc-def", Type: "AWS::EC2::VPC", Scope: "us-east-1", Properties: props(map[string]any{"IsDefault": true})},
+	}
+	for _, c := range []struct {
+		selects func(string) bool
+		deleted []string
+	}{
+		{func(string) bool { return true }, []string{address, vm, g}},
+		{func(rt string) bool { return rt != "eip" }, []string{vm, g}},
+	} {
+		r := registered(t, "security-group", fixtures)
+		ids, err := r.GetAndSetIdentifiers(resources.WithSelection(context.Background(), c.selects), config.Config{})
+		require.NoError(t, err)
+		require.Equal(t, []string{"sg-1"}, ids)
+		results, err := r.Nuke(context.Background(), ids)
+		require.NoError(t, err)
+		require.NoError(t, results[0].Error)
+		require.Equal(t, c.deleted, clouddrivertest.Deleted(t))
+	}
+}
+
+// A network interface's delete first terminates the instance it is attached to, after releasing its
+// Elastic IPs, as cloud-nuke's own code does. A run that does not delete eip leaves the addresses, and
+// still terminates the instance.
+func TestANetworkInterfacesDeleteReleasesOnlyTheAddressesTheRunWouldRelease(t *testing.T) {
+	const eni, instance, eip = "AWS::EC2::NetworkInterface", "AWS::EC2::Instance", "AWS::EC2::EIP"
+	n := "aws/" + eni + "/us-east-1/eni-1"
+	vm, address := "aws/"+instance+"/us-east-1/i-1", "aws/"+eip+"/us-east-1/1.2.3.4|eipalloc-1"
+	fixtures := []clouddriver.Resource{
+		{ID: n, Type: eni, Scope: "us-east-1", Deletable: true, Tags: map[string]string{}, Properties: props(map[string]any{"InterfaceType": "interface", "VpcId": "vpc-def"})},
+		{ID: vm, NativeID: "i-1", Type: instance, Scope: "us-east-1", Deletable: true, References: refs(n, "NetworkInterfaces.NetworkInterfaceId"), Properties: props(map[string]any{"VpcId": "vpc-def"})},
+		{ID: address, Type: eip, Scope: "us-east-1", Deletable: true, References: refs(vm, "InstanceId"), Properties: props(map[string]any{"AllocationId": "eipalloc-1", "InstanceId": "i-1"})},
+		{ID: "aws/AWS::EC2::VPC/us-east-1/vpc-def", Type: "AWS::EC2::VPC", Scope: "us-east-1", Properties: props(map[string]any{"IsDefault": true})},
+	}
+	for _, c := range []struct {
+		selects func(string) bool
+		deleted []string
+	}{
+		{func(string) bool { return true }, []string{address, vm, n}},
+		{func(rt string) bool { return rt != "eip" }, []string{vm, n}},
+	} {
+		r := registered(t, "network-interface", fixtures)
+		ids, err := r.GetAndSetIdentifiers(resources.WithSelection(context.Background(), c.selects), config.Config{})
+		require.NoError(t, err)
+		require.Equal(t, []string{"eni-1"}, ids)
+		results, err := r.Nuke(context.Background(), ids)
+		require.NoError(t, err)
+		require.NoError(t, results[0].Error)
+		require.Equal(t, c.deleted, clouddrivertest.Deleted(t))
+	}
+}
+
+// An instance's delete first releases only the Elastic IPs the run would release as eip, as cloud-nuke's
+// own code releases them: none when the run does not delete eip, and not one whose cloud-nuke-excluded
+// tag or the ElasticIP section's rules keep it, nor one associated with an instance outside a default
+// VPC, whose release AWS refuses cloud-nuke's own code. The instance goes all the same, as it does
+// through cloud-nuke's own code when a release fails.
+func TestAnInstancesDeleteReleasesOnlyTheAddressesTheRunWouldRelease(t *testing.T) {
+	const instance, eip, vpc = "AWS::EC2::Instance", "AWS::EC2::EIP", "AWS::EC2::VPC"
+	vm := func(id, vpcID string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + instance + "/us-east-1/" + id, Type: instance, Scope: "us-east-1", Deletable: true, Tags: map[string]string{},
+			Properties: props(map[string]any{"State": map[string]any{"Name": "running"}, "InstanceId": id, "VpcId": vpcID})}
+	}
+	inDefault, inOther := vm("i-1", "vpc-def"), vm("i-2", "vpc-other")
+	address := func(alloc string, on clouddriver.Resource, tags map[string]string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + eip + "/us-east-1/1.2.3.4|" + alloc, Type: eip, Scope: "us-east-1", Deletable: true, Tags: tags,
+			References: refs(on.ID, "InstanceId"), Properties: props(map[string]any{"AllocationId": alloc, "InstanceId": on.NativeID})}
+	}
+	inDefault.NativeID, inOther.NativeID = "i-1", "i-2"
+	plain := address("eipalloc-1", inDefault, map[string]string{})
+	excluded := address("eipalloc-2", inDefault, map[string]string{"cloud-nuke-excluded": "true"})
+	named := address("eipalloc-3", inDefault, map[string]string{"Name": "keep-me"})
+	outside := address("eipalloc-4", inOther, map[string]string{})
+	fixtures := []clouddriver.Resource{inDefault, inOther, plain, excluded, named, outside,
+		{ID: "aws/" + vpc + "/us-east-1/vpc-def", Type: vpc, Scope: "us-east-1", Properties: props(map[string]any{"IsDefault": true})},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-other", Type: vpc, Scope: "us-east-1", Properties: props(map[string]any{"IsDefault": false})},
+	}
+	cfg := config.Config{ElasticIP: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^keep")}}}}}
+	for _, c := range []struct {
+		selects func(string) bool
+		deleted []string
+	}{
+		{func(string) bool { return true }, []string{plain.ID, inDefault.ID, inOther.ID}},
+		{func(rt string) bool { return rt == "ec2" }, []string{inDefault.ID, inOther.ID}},
+	} {
+		r := registered(t, "ec2", fixtures)
+		ids, err := r.GetAndSetIdentifiers(resources.WithSelection(context.Background(), c.selects), cfg)
+		require.NoError(t, err)
+		require.Equal(t, []string{"i-1", "i-2"}, ids)
+		results, err := r.Nuke(context.Background(), ids)
+		require.NoError(t, err)
+		for _, res := range results {
+			require.NoError(t, res.Error, res.Identifier)
+		}
+		require.Equal(t, c.deleted, clouddrivertest.Deleted(t))
+	}
+}
+
+// eip fails, without sending it to the driver, an Elastic IP whose release AWS refuses cloud-nuke's own
+// code: one associated with an instance outside a default VPC, or with a network interface that no
+// instance holds. It releases one associated with an instance in a default VPC, which AWS's own
+// release disassociates, and one associated with nothing.
+func TestAnElasticIPIsReleasedOnlyWhereAWSWouldReleaseIt(t *testing.T) {
+	const instance, eip, vpc, association = "AWS::EC2::Instance", "AWS::EC2::EIP", "AWS::EC2::VPC", "AWS::EC2::EIPAssociation"
+	vm := func(id, vpcID string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + instance + "/us-east-1/" + id, NativeID: id, Type: instance, Scope: "us-east-1", Deletable: true, Properties: props(map[string]any{"VpcId": vpcID})}
+	}
+	inDefault, inOther := vm("i-1", "vpc-def"), vm("i-2", "vpc-other")
+	stamped := map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))}
+	address := func(alloc string, on *clouddriver.Resource) clouddriver.Resource {
+		a := clouddriver.Resource{ID: "aws/" + eip + "/us-east-1/1.2.3.4|" + alloc, Type: eip, Scope: "us-east-1", Deletable: true, Tags: stamped,
+			Properties: props(map[string]any{"AllocationId": alloc})}
+		if on != nil {
+			a.References, a.Properties = refs(on.ID, "InstanceId"), props(map[string]any{"AllocationId": alloc, "InstanceId": on.NativeID})
+		}
+		return a
+	}
+	released, refused, onInterface, free := address("eipalloc-1", &inDefault), address("eipalloc-2", &inOther), address("eipalloc-3", nil), address("eipalloc-4", nil)
+	r := registered(t, "eip", []clouddriver.Resource{inDefault, inOther, released, refused, onInterface, free,
+		{ID: "aws/" + vpc + "/us-east-1/vpc-def", Type: vpc, Scope: "us-east-1", Properties: props(map[string]any{"IsDefault": true})},
+		{ID: "aws/" + vpc + "/us-east-1/vpc-other", Type: vpc, Scope: "us-east-1", Properties: props(map[string]any{"IsDefault": false})},
+		{ID: "aws/" + association + "/us-east-1/eipassoc-3", Type: association, Scope: "us-east-1",
+			Properties: props(map[string]any{"AllocationId": "eipalloc-3", "NetworkInterfaceId": "eni-3"})},
 	})
-	nukeAll(t, r, "sg-1")
-	require.Equal(t, []string{address, vm, g}, clouddrivertest.Deleted(t))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"eipalloc-1", "eipalloc-2", "eipalloc-3", "eipalloc-4"}, ids, "every one is listed, as cloud-nuke's own code lists it")
+	results, err := r.Nuke(context.Background(), ids)
+	require.Error(t, err)
+	byID := map[string]error{}
+	for _, res := range results {
+		byID[res.Identifier] = res.Error
+	}
+	require.NoError(t, byID["eipalloc-1"])
+	require.NoError(t, byID["eipalloc-4"])
+	require.ErrorContains(t, byID["eipalloc-2"], "InvalidIPAddress.InUse")
+	require.ErrorContains(t, byID["eipalloc-2"], "i-2 in vpc-other, which is not a default VPC")
+	require.ErrorContains(t, byID["eipalloc-3"], "InvalidIPAddress.InUse")
+	require.ErrorContains(t, byID["eipalloc-3"], "eni-3")
+	require.False(t, util.IsWarningError(byID["eipalloc-2"]), "AWS's refusal fails cloud-nuke's own release too")
+	require.ElementsMatch(t, []string{released.ID, free.ID}, clouddrivertest.Deleted(t))
 }
 
 // A VPC's delete deletes the VPN gateway attached to it once it is detached, as cloud-nuke's own code
@@ -494,7 +632,8 @@ func TestWhatTheDriversDeleteWouldDetachFirstIsNotSent(t *testing.T) {
 		"rds-global-cluster": {[]clouddriver.Resource{remote, {ID: "aws/" + global + "/global/g-1", Type: global, Scope: "global", Deletable: true, Tags: map[string]string{},
 			Properties: props(map[string]any{"GlobalClusterIdentifier": "g-1"})}}, "InvalidGlobalClusterStateFault", false},
 		"eip": {[]clouddriver.Resource{{ID: "aws/" + eip + "/us-east-1/1.2.3.4|eipalloc-1", Type: eip, Scope: "us-east-1", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC))},
-			Properties: props(map[string]any{"AllocationId": "eipalloc-1", "InstanceId": "i-1"})}}, "InvalidIPAddress.InUse", false},
+			References: refs("aws/AWS::EC2::Instance/us-east-1/i-1", "InstanceId"), Properties: props(map[string]any{"AllocationId": "eipalloc-1", "InstanceId": "i-1"})},
+			{ID: "aws/AWS::EC2::Instance/us-east-1/i-1", Type: "AWS::EC2::Instance", Scope: "us-east-1", Properties: props(map[string]any{"VpcId": "vpc-1"})}}, "InvalidIPAddress.InUse", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := registered(t, name, c.fixtures)

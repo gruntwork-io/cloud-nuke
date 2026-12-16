@@ -81,6 +81,10 @@ func getRegisteredGlobalResources(types []clouddriver.Type) []resources.AwsResou
 // moversFor(types) decides.
 func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsResource {
 	moved, nativeWhen := moversFor(types)
+	// eipOptions are those eip lists and releases an Elastic IP by. ec2, network-interface and
+	// security-group judge by them too an address they would release before an instance goes, so only
+	// one the run would release as eip goes.
+	eipOptions := []resources.DriverBackedOption{resources.IdentifyByProperty("AllocationId"), resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.RefuseInUseAddress()}
 	// Note: The order is important because it determines the order of nuking resources. Some resources need to
 	// be deleted before others (Dependencies between resources exist). For example, we want to delete all EC2
 	// instances before deleting the VPC.
@@ -122,7 +126,7 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewDynamoDB(), "AWS::DynamoDB::Table", resources.LiftProtections()),
 		moved(resources.NewEBSVolumes(), "AWS::EC2::Volume", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "creating", "error")),
 		moved(resources.NewEBApplications(), "AWS::ElasticBeanstalk::Application", resources.AlsoDelete("AWS::ElasticBeanstalk::Environment")),
-		moved(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.TimeFromProperty("LaunchTime"), resources.IgnoreCreationTime(), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDelete("AWS::EC2::EIP")),
+		moved(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.TimeFromProperty("LaunchTime"), resources.IgnoreCreationTime(), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDeleteAs("AWS::EC2::EIP", resources.NewEIPAddresses(), eipOptions...)),
 		moved(resources.NewEC2DedicatedHosts(), "AWS::EC2::Host", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "under-assessment", "permanent-failure"), resources.SkipWhenSet("Instances")),
 		moved(resources.NewEC2KeyPairs(), "AWS::EC2::KeyPair", resources.IdentifyByProperty("KeyPairId"), resources.SkipWhenCascadeKept("AWS::SSM::Parameter", "/ec2/keypair/", "KeyPairId", resources.NewSSMParameter(), "LastModifiedDate")),
 		moved(resources.NewEC2PlacementGroups(), "AWS::EC2::PlacementGroup", resources.FirstSeenAge()),
@@ -140,7 +144,7 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewElasticFileSystem(), "AWS::EFS::FileSystem", resources.NameFromTag("Name"), resources.AlsoDelete("AWS::EFS::AccessPoint"), resources.AlsoDelete("AWS::EFS::MountTarget")),
 		// AWS refuses cloud-nuke's own release of an address still associated with an instance, which
 		// the driver's delete would first disassociate.
-		moved(resources.NewEIPAddresses(), "AWS::EC2::EIP", resources.IdentifyByProperty("AllocationId"), resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.RefuseWhenSet("InstanceId", "InvalidIPAddress.InUse")),
+		moved(resources.NewEIPAddresses(), "AWS::EC2::EIP", eipOptions...),
 		moved(resources.NewEKSClusters(), "AWS::EKS::Cluster", resources.AlsoDelete("AWS::EKS::Nodegroup"), resources.AlsoDelete("AWS::EKS::FargateProfile"), resources.OneAtATime("AWS::EKS::FargateProfile")),
 		moved(resources.NewElasticCacheServerless(), "AWS::ElastiCache::ServerlessCache", resources.OnlyWhen("Status", "available")),
 		moved(resources.NewElasticaches(), "AWS::ElastiCache::ReplicationGroup", resources.AlsoList("AWS::ElastiCache::CacheCluster"), resources.SkipTypeWhenSet("AWS::ElastiCache::CacheCluster", "ReplicationGroupId")),
@@ -212,9 +216,9 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		// 1. Route Tables (custom route tables must be disassociated and deleted before subnets/VPC)
 		moved(resources.NewRouteTable(), "AWS::EC2::RouteTable", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SubnetRouteTableAssociation"), resources.DefaultsByVPC(func(c config.Config) bool { return c.RouteTable.DefaultOnly })),
 		// 2. Network Interfaces (ENIs must be deleted before security groups and subnets)
-		moved(resources.NewNetworkInterface(), "AWS::EC2::NetworkInterface", resources.NameFromTag("Name"), resources.OnlyWhen("InterfaceType", "interface"), resources.FirstSeenAge(), resources.DefaultsByVPC(func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, "VpcId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
+		moved(resources.NewNetworkInterface(), "AWS::EC2::NetworkInterface", resources.NameFromTag("Name"), resources.OnlyWhen("InterfaceType", "interface"), resources.FirstSeenAge(), resources.DefaultsByVPC(func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, "VpcId"), resources.AlsoDeleteAs("AWS::EC2::EIP", resources.NewEIPAddresses(), eipOptions...), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 3. Security Groups (must be deleted before VPC, after ENIs that reference them)
-		nativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
+		nativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId"), resources.AlsoDeleteAs("AWS::EC2::EIP", resources.NewEIPAddresses(), eipOptions...), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 4. Network ACLs (must be deleted before subnets)
 		moved(resources.NewNetworkACL(), "AWS::EC2::NetworkAcl", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SubnetNetworkAclAssociation")),
 		// 5. Subnets (after ENIs, security groups, network ACLs)
@@ -264,7 +268,9 @@ func moversFor(types []clouddriver.Type) (
 
 // ownCodeFor returns whether a type keeps cloud-nuke's own code, given the driver's types: when the
 // driver does not report its driver type, or a type its AlsoList names, as one it both lists and
-// deletes, since through the driver some of its resources could not be found or deleted; or when its
+// deletes, since through the driver some of its resources could not be found or deleted; when it does
+// not report a type the type reads to judge what AWS would refuse as one it both lists and gets, since
+// through the driver it would fail what cloud-nuke's own code deletes; or when its
 // cloud-nuke code filters on tags that the driver reports none of, for its driver type or any type
 // its AlsoList names, since through the driver no tag, cloud-nuke-excluded among them, could keep
 // such a resource. It says why once a type, in a debug line. Without types, every type moves.
@@ -287,6 +293,11 @@ func ownCodeFor(types []clouddriver.Type) func(resources.AwsResource, string, []
 		for _, typ := range listed {
 			if t, ok := known[typ]; !ok || !t.ListsAndDeletes() {
 				return keep(r, "the driver does not both list and delete %s", typ)
+			}
+		}
+		for _, typ := range resources.ReadDriverTypes(opts...) {
+			if t, ok := known[typ]; !ok || !slices.Contains(t.Methods, "list") || !slices.Contains(t.Methods, "get") {
+				return keep(r, "the driver does not both list and get %s, which it reads to judge what AWS would refuse", typ)
 			}
 		}
 		// A type whose code filters on its own resources' tags needs them for every type it lists.

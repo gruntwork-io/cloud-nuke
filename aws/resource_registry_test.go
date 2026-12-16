@@ -3,6 +3,7 @@ package aws
 import (
 	"context"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/gruntwork-io/cloud-nuke/aws/resources"
@@ -124,6 +125,40 @@ func TestATypeFilteredOnTagsTheDriverDoesNotReportKeepsItsOwnCode(t *testing.T) 
 		}
 	}
 	assert.Equal(t, want, kept)
+}
+
+// eip keeps cloud-nuke's own code unless the driver both lists and gets the instances, VPCs and Elastic
+// IP associations it reads to judge whether AWS would refuse a release, since through the driver it
+// would fail every release that needs one, which cloud-nuke's own code sends.
+func TestAnElasticIPKeepsItsOwnCodeWithoutWhatItsReleaseReads(t *testing.T) {
+	t.Setenv(clouddriver.EnvVar("aws"), "")
+	own := reflect.TypeOf(resources.NewEIPAddresses())
+	typ := func(name string, methods ...string) clouddriver.Type {
+		return clouddriver.Type{Type: name, ScopeKinds: []string{"region"}, Methods: methods, Taggable: true}
+	}
+	all := []clouddriver.Type{
+		typ("AWS::EC2::EIP", "list", "get", "delete"),
+		typ("AWS::EC2::Instance", "list", "get", "delete"),
+		typ("AWS::EC2::VPC", "list", "get", "delete"),
+		typ("AWS::EC2::EIPAssociation", "list", "get", "delete"),
+	}
+	for _, c := range []struct {
+		types []clouddriver.Type
+		kept  bool
+	}{
+		{all, false},
+		{all[:3], true},
+		{append(all[:3:3], typ("AWS::EC2::EIPAssociation", "list")), true},
+	} {
+		clouddrivertest.UseTypes(t, c.types)
+		cfg, _ := standIn(t, nil)
+		types, err := resources.DriverTypes(context.Background(), cfg)
+		require.NoError(t, err)
+		registered := getRegisteredRegionalResources(types)
+		i := slices.IndexFunc(registered, func(r resources.AwsResource) bool { return r.ResourceName() == "eip" })
+		require.GreaterOrEqual(t, i, 0)
+		assert.Equal(t, c.kept, reflect.TypeOf(registered[i]) == own, "with %d types", len(c.types))
+	}
 }
 
 // A moved type keeps cloud-nuke's own code unless the driver both lists and deletes its driver type

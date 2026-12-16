@@ -1534,37 +1534,37 @@ func TestIgnoreCreationTimeDatesOnlyByTheProperty(t *testing.T) {
 
 // RefuseWhenSet reads each resource again as its delete starts and fails, without sending it to the
 // driver, one whose property still holds a value, with AWS's error code, as AWS refuses cloud-nuke's
-// own release of an Elastic IP still associated with an instance. What an earlier delete took off
-// since the list no longer counts.
+// own delete of a cluster still in a global database. What an earlier delete took off since the list
+// no longer counts.
 func TestRefuseWhenSetFailsWhatStillHoldsTheProperty(t *testing.T) {
-	const typ = "AWS::EC2::EIP"
-	held, free := "aws/"+typ+"/us-east-1/1.2.3.4|eipalloc-1", "aws/"+typ+"/us-east-1/5.6.7.8|eipalloc-2"
-	address := func(id string, props string) clouddriver.Resource {
-		return clouddriver.Resource{ID: id, Type: typ, Scope: "us-east-1", UID: id, Deletable: true, Tags: map[string]string{}, Properties: json.RawMessage(props)}
+	const typ = "AWS::RDS::DBCluster"
+	held, free := "aws/"+typ+"/us-east-1/db-1", "aws/"+typ+"/us-east-1/db-2"
+	cluster := func(id, name, props string) clouddriver.Resource {
+		return clouddriver.Resource{ID: id, Type: typ, Scope: "us-east-1", Name: name, UID: id, Deletable: true, Tags: map[string]string{}, Properties: json.RawMessage(props)}
 	}
 	r := driverBacked(t, []clouddriver.Resource{
-		address(held, `{"AllocationId":"eipalloc-1","InstanceId":"i-1"}`),
-		address(free, `{"AllocationId":"eipalloc-2","InstanceId":""}`),
-	}, NewEIPAddresses(), typ, IdentifyByProperty("AllocationId"), RefuseWhenSet("InstanceId", "InvalidIPAddress.InUse"))
+		cluster(held, "db-1", `{"GlobalClusterIdentifier":"g-1"}`),
+		cluster(free, "db-2", `{"GlobalClusterIdentifier":""}`),
+	}, NewDBClusters(), typ, RefuseWhenSet("GlobalClusterIdentifier", "InvalidDBClusterStateFault"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
-	require.Equal(t, []string{"eipalloc-1", "eipalloc-2"}, ids, "both are listed, as cloud-nuke's own code lists them")
+	require.Equal(t, []string{"db-1", "db-2"}, ids, "both are listed, as cloud-nuke's own code lists them")
 	results, err := r.Nuke(context.Background(), ids)
-	require.Error(t, err)
+	require.NoError(t, err, "AWS's refusal warns, as it does for cloud-nuke's own delete")
 	byID := map[string]error{}
 	for _, res := range results {
 		byID[res.Identifier] = res.Error
 	}
-	require.NoError(t, byID["eipalloc-2"])
-	require.ErrorContains(t, byID["eipalloc-1"], "InvalidIPAddress.InUse")
-	require.False(t, util.IsWarningError(byID["eipalloc-1"]), "AWS's refusal fails cloud-nuke's own release too")
-	require.Equal(t, [][]string{{free}}, clouddrivertest.DeleteCalls(t), "the associated address is never sent")
+	require.NoError(t, byID["db-2"])
+	require.ErrorContains(t, byID["db-1"], "InvalidDBClusterStateFault")
+	require.True(t, util.IsWarningError(byID["db-1"]))
+	require.Equal(t, [][]string{{free}}, clouddrivertest.DeleteCalls(t), "the held cluster is never sent")
 
-	// Its instance terminated since, which took the association off, so a later delete releases it.
+	// Detached from its global database since, so a later delete deletes it.
 	require.NoError(t, r.(*driverResource).Client.Close())
-	clouddrivertest.Use(t, "aws", []clouddriver.Resource{address(held, `{"AllocationId":"eipalloc-1"}`)})
+	clouddrivertest.Use(t, "aws", []clouddriver.Resource{cluster(held, "db-1", `{}`)})
 	r.Init(aws.Config{Region: "us-east-1"}, "")
-	results, err = r.Nuke(context.Background(), []string{"eipalloc-1"})
+	results, err = r.Nuke(context.Background(), []string{"db-1"})
 	require.NoError(t, err)
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{held}, clouddrivertest.Deleted(t))
