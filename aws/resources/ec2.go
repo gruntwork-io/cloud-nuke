@@ -35,11 +35,8 @@ func NewEC2Instances() AwsResource {
 			return c.EC2
 		},
 		Lister: listEC2Instances,
-		Nuker: resource.MultiStepDeleter(
-			releaseInstanceEIPs,
-			terminateEC2Instance,
-			waitForEC2InstanceTerminated,
-		),
+		// Terminate every instance in the batch, then wait for them all at once.
+		Nuker: resource.ConcurrentDeleteThenWaitAll(releaseEIPsAndTerminateEC2Instance, waitForEC2InstancesTerminated),
 	})
 }
 
@@ -156,10 +153,19 @@ func terminateEC2Instance(ctx context.Context, client EC2InstancesAPI, instanceI
 	return err
 }
 
-// waitForEC2InstanceTerminated waits for a single EC2 instance to be terminated.
-func waitForEC2InstanceTerminated(ctx context.Context, client EC2InstancesAPI, instanceID *string) error {
+// releaseEIPsAndTerminateEC2Instance releases an instance's Elastic IPs, then terminates it.
+// If releasing fails, the instance is not terminated.
+func releaseEIPsAndTerminateEC2Instance(ctx context.Context, client EC2InstancesAPI, instanceID *string) error {
+	if err := releaseInstanceEIPs(ctx, client, instanceID); err != nil {
+		return err
+	}
+	return terminateEC2Instance(ctx, client, instanceID)
+}
+
+// waitForEC2InstancesTerminated waits for all the given EC2 instances to be terminated.
+func waitForEC2InstancesTerminated(ctx context.Context, client EC2InstancesAPI, ids []string) error {
 	waiter := ec2.NewInstanceTerminatedWaiter(client)
 	return waiter.Wait(ctx, &ec2.DescribeInstancesInput{
-		InstanceIds: []string{aws.ToString(instanceID)},
+		InstanceIds: ids,
 	}, DefaultWaitTimeout)
 }

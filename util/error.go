@@ -150,7 +150,7 @@ func IsWarningError(err error) bool {
 		// gateway, Lambda, VPC endpoint, etc.). AWS returns the generic
 		// InvalidParameterValue code here, so we have to discriminate on the
 		// message. Same ordering/dependency pattern as DependencyViolation —
-		// the next run succeeds once the attaching resource is gone.
+		// a later round succeeds once the attaching resource is gone.
 		if apiErr.ErrorCode() == "InvalidParameterValue" &&
 			strings.Contains(apiErr.ErrorMessage(), "Network interface") &&
 			strings.Contains(apiErr.ErrorMessage(), "currently in use") {

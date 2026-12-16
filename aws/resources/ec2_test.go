@@ -2,7 +2,10 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,11 +22,48 @@ type mockedEC2Instances struct {
 	DescribeInstancesOutput         ec2.DescribeInstancesOutput
 	DescribeInstanceAttributeOutput map[string]ec2.DescribeInstanceAttributeOutput
 	TerminateInstancesOutput        ec2.TerminateInstancesOutput
+	TerminateInstancesErrors        map[string]error
 	DescribeAddressesOutput         ec2.DescribeAddressesOutput
 	ReleaseAddressOutput            ec2.ReleaseAddressOutput
+	Calls                           *ec2InstanceCallLog
 }
 
-func (m mockedEC2Instances) DescribeInstances(_ context.Context, _ *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+// ec2InstanceCallLog records the TerminateInstances and DescribeInstances calls a mock receives.
+// The nuker terminates instances concurrently, so it locks.
+type ec2InstanceCallLog struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (l *ec2InstanceCallLog) add(call string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, call)
+}
+
+func (l *ec2InstanceCallLog) list() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.calls...)
+}
+
+// terminatedEC2Instances is a DescribeInstances response that reports the given instances terminated.
+func terminatedEC2Instances(ids ...string) ec2.DescribeInstancesOutput {
+	instances := make([]types.Instance, len(ids))
+	for i, id := range ids {
+		instances[i] = types.Instance{
+			InstanceId: aws.String(id),
+			State:      &types.InstanceState{Name: types.InstanceStateNameTerminated},
+		}
+	}
+	return ec2.DescribeInstancesOutput{Reservations: []types.Reservation{{Instances: instances}}}
+}
+
+func (m mockedEC2Instances) DescribeInstances(_ context.Context, params *ec2.DescribeInstancesInput, _ ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error) {
+	m.Calls.add("DescribeInstances " + strings.Join(params.InstanceIds, " "))
 	return &m.DescribeInstancesOutput, nil
 }
 
@@ -34,7 +74,13 @@ func (m mockedEC2Instances) DescribeInstanceAttribute(_ context.Context, params 
 	return &output, nil
 }
 
-func (m mockedEC2Instances) TerminateInstances(_ context.Context, _ *ec2.TerminateInstancesInput, _ ...func(*ec2.Options)) (*ec2.TerminateInstancesOutput, error) {
+func (m mockedEC2Instances) TerminateInstances(_ context.Context, params *ec2.TerminateInstancesInput, _ ...func(*ec2.Options)) (*ec2.TerminateInstancesOutput, error) {
+	m.Calls.add("TerminateInstances " + strings.Join(params.InstanceIds, " "))
+	for _, id := range params.InstanceIds {
+		if err := m.TerminateInstancesErrors[id]; err != nil {
+			return nil, err
+		}
+	}
 	return &m.TerminateInstancesOutput, nil
 }
 
@@ -182,4 +228,51 @@ func TestTerminateEC2Instance(t *testing.T) {
 
 	err := terminateEC2Instance(context.Background(), mock, aws.String("testId1"))
 	require.NoError(t, err)
+}
+
+func TestEC2Instances_NukeTerminatesAllThenWaitsOnce(t *testing.T) {
+	t.Parallel()
+
+	calls := &ec2InstanceCallLog{}
+	r := NewEC2Instances().(*AwsResourceAdapter[EC2InstancesAPI]).Resource
+	r.Client = mockedEC2Instances{
+		DescribeInstancesOutput: terminatedEC2Instances("i-1", "i-2", "i-3"),
+		Calls:                   calls,
+	}
+
+	_, err := r.Nuke(context.Background(), []string{"i-1", "i-2", "i-3"})
+	require.NoError(t, err)
+
+	// Every instance is terminated before the first wait, and one wait covers all of them.
+	apiCalls := calls.list()
+	require.Len(t, apiCalls, 4)
+	require.ElementsMatch(t, []string{"TerminateInstances i-1", "TerminateInstances i-2", "TerminateInstances i-3"}, apiCalls[:3])
+	require.Equal(t, "DescribeInstances i-1 i-2 i-3", apiCalls[3])
+}
+
+func TestEC2Instances_NukeReportsTerminateFailureAndWaitsForTheRest(t *testing.T) {
+	t.Parallel()
+
+	terminateErr := errors.New("terminate failed")
+	calls := &ec2InstanceCallLog{}
+	r := NewEC2Instances().(*AwsResourceAdapter[EC2InstancesAPI]).Resource
+	r.Client = mockedEC2Instances{
+		DescribeInstancesOutput:  terminatedEC2Instances("i-1", "i-3"),
+		TerminateInstancesErrors: map[string]error{"i-2": terminateErr},
+		Calls:                    calls,
+	}
+
+	results, err := r.Nuke(context.Background(), []string{"i-1", "i-2", "i-3"})
+	require.Error(t, err)
+
+	got := make(map[string]error, len(results))
+	for _, result := range results {
+		got[result.Identifier] = result.Error
+	}
+	require.Equal(t, map[string]error{"i-1": nil, "i-2": terminateErr, "i-3": nil}, got)
+
+	// The failed instance is left out of the one wait.
+	apiCalls := calls.list()
+	require.Len(t, apiCalls, 4)
+	require.Equal(t, "DescribeInstances i-1 i-3", apiCalls[3])
 }

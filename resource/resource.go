@@ -215,7 +215,7 @@ func (r *Resource[C]) Nuke(ctx context.Context, identifiers []string) ([]NukeRes
 	for _, result := range results {
 		if result.Error != nil {
 			if util.IsWarningError(result.Error) {
-				logging.Warnf("[Warning] %s %s: %s (non-fatal, will retry next run)",
+				logging.Warnf("[Warning] %s %s: %s (non-fatal, retried while the run still deletes something)",
 					r.ResourceTypeName, result.Identifier, result.Error)
 			} else {
 				logging.Errorf("[Failed] %s %s: %s", r.ResourceTypeName, result.Identifier, result.Error)
