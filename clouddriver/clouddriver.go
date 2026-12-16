@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -84,7 +85,9 @@ func (r Resource) Property(path string) any {
 
 // Scope is how a list went in one scope: ok, disabled, or unknown when it could not be read.
 type Scope struct {
-	Scope  string `json:"scope"`
+	Scope string `json:"scope"`
+	// Kind is what kind of scope it is: global, region or zone.
+	Kind   string `json:"kind"`
 	Status string `json:"status"`
 	// Reason says why a scope is disabled, and whether it can still hold resources: only notOffered
 	// means it cannot.
@@ -167,10 +170,14 @@ type Client struct {
 
 	typesCache
 
+	scopesCache
+
 	// key is the client's entry in open.
 	key string
-	// cloud is the cloud configure said the driver serves, aws or gcp.
-	cloud string
+	// cloud is the cloud configure said the driver serves, aws or gcp, and levels are what configure
+	// said the session may do.
+	cloud  string
+	levels []string
 	// proc is the driver's process, and exited is closed once it has exited and exit says how. Both are
 	// nil for a client with no process.
 	proc   *os.Process
@@ -244,44 +251,103 @@ var (
 	refusedStopTimeout = 5 * time.Second
 )
 
+// killWait bounds each wait for a driver that should be gone: for its output to end once it has
+// exited, which a process it started can hold open, and for it to exit once it is killed.
+var killWait = 5 * time.Second
+
 var (
 	openMu sync.Mutex
 	open   = map[string]*Client{}
 	// failed holds why a driver could not start or be configured, so the run's other types and
 	// regions get the same error rather than each starting a driver of its own.
 	failed = map[string]error{}
+	// starting holds, for a driver an Open is starting, a channel closed once it has started or failed,
+	// so another Open of it waits for that one rather than start a second.
+	starting = map[string]chan struct{}{}
+	// allowed are the levels beyond read that each driver the run opens asks for, as Allow sets them.
+	allowed []string
 )
+
+// Allow lets each driver the run opens from now on do more than read, at the protocol's levels:
+// update, to stamp a first-seen tag or clear what keeps a resource from being deleted; delete; and
+// lift, to turn off a protection before a delete, which needs delete. A driver's levels are fixed when
+// it starts, and one driver serves every use of its target in the run, so a run allows the widest it
+// needs before it opens a driver. Each call adds to what the calls before it allowed. With none, a
+// driver may only read.
+func Allow(levels ...string) {
+	openMu.Lock()
+	defer openMu.Unlock()
+	for _, level := range levels {
+		if !slices.Contains(allowed, level) {
+			allowed = append(allowed, level)
+		}
+	}
+}
 
 // Open returns the driver at path configured for target, starting it on first use, or again once
 // it has exited or was closed. A run shares one process per cloud and target across every region and
 // type. A driver that cannot start, or whose configure fails in a way another try does not change,
 // such as accessDenied, fails every Open of it for the rest of the run; one that exits, runs out of
-// time or answers a kind such as throttled is started again by the next Open.
+// time or answers a kind such as throttled is started again by the next Open. Open holds no lock while
+// it waits for a driver, so one that is slow to start or stop holds up no other target.
 func Open(ctx context.Context, path, target string) (*Client, error) {
-	openMu.Lock()
-	defer openMu.Unlock()
 	key := path + "\x00" + target
-	if err, ok := failed[key]; ok {
-		return nil, err
+	for {
+		openMu.Lock()
+		if err, ok := failed[key]; ok {
+			openMu.Unlock()
+			return nil, err
+		}
+		if d, ok := open[key]; ok && d.running() {
+			openMu.Unlock()
+			return d, nil
+		}
+		if started, ok := starting[key]; ok {
+			openMu.Unlock()
+			// Another Open is starting the driver: this one takes what it gets, or tries again if it
+			// failed in a way another try may change.
+			select {
+			case <-started:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		started := make(chan struct{})
+		starting[key] = started
+		levels := append([]string{"read"}, allowed...)
+		openMu.Unlock()
+
+		d, lasts, err := dial(ctx, path, target, levels)
+
+		openMu.Lock()
+		delete(starting, key)
+		switch {
+		case err == nil:
+			d.key = key
+			open[key] = d
+		case lasts:
+			failed[key] = err
+		}
+		close(started)
+		openMu.Unlock()
+		return d, err
 	}
-	if d, ok := open[key]; ok && d.running() {
-		return d, nil
-	}
+}
+
+// dial starts the driver at path and configures it for target at levels. It reports whether a failure
+// will last: a driver that cannot start, or whose configure fails in a way another try does not change.
+func dial(ctx context.Context, path, target string, levels []string) (*Client, bool, error) {
 	d, err := start(path)
 	if err != nil {
-		failed[key] = err
-		return nil, err
+		return nil, true, err
 	}
-	d.key = key
-	// Reading, deleting and turning off a protection before a delete, as cloud-nuke's own code does
-	// for some types, are all it needs; the driver refuses anything else for the session.
-	// Update is only for stamping a first-seen tag on a type the driver cannot date, and for clearing
-	// what keeps a resource from being deleted, as a policy that bounds a role's permissions.
-	params := map[string]any{"protocolVersion": "1", "target": target, "levels": []string{"read", "update", "delete", "lift"}, "caller": "cloud-nuke"}
+	params := map[string]any{"protocolVersion": "1", "target": target, "levels": levels, "caller": "cloud-nuke"}
 	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	var configured struct {
-		Cloud string `json:"cloud"`
+		Cloud  string   `json:"cloud"`
+		Levels []string `json:"levels"`
 	}
 	if err := d.call(handshake, "configure", params, &configured); err != nil {
 		d.stop(refusedStopTimeout)
@@ -295,14 +361,10 @@ func Open(ctx context.Context, path, target string) (*Client, error) {
 			}
 			d.mu.Unlock()
 		}
-		if lasting(err) {
-			failed[key] = err
-		}
-		return nil, err
+		return nil, lasting(err), err
 	}
-	d.cloud = configured.Cloud
-	open[key] = d
-	return d, nil
+	d.cloud, d.levels = configured.Cloud, configured.Levels
+	return d, false, nil
 }
 
 // Close stops the driver for every holder of d: it starts no new cloud call, and Close waits for
@@ -318,11 +380,20 @@ func (d *Client) Close() error {
 	stopped := d.stop(stopTimeout)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if stopped && d.exit != nil && !d.exit.success {
+	switch {
+	case !stopped:
+	case d.exit == nil:
+		return errAbandoned
+	case !d.exit.success:
 		return d.exit
+	default:
+		logging.Debugf("[cloud driver] stopped: %s", d.exit.status)
 	}
 	return nil
 }
+
+// errAbandoned is why Close gave up on a driver that did not exit even once killed.
+var errAbandoned = errors.New("the cloud driver did not exit once killed, so cloud-nuke stopped waiting for it")
 
 // CloseAll closes every driver Open started, as a run does before it exits.
 func CloseAll() error {
@@ -357,10 +428,26 @@ func (d *Client) stop(wait time.Duration) bool {
 	select {
 	case <-d.exited:
 	case <-time.After(wait):
-		_ = d.proc.Kill()
-		<-d.exited
+		d.kill()
 	}
 	return running
+}
+
+// kill kills the driver and every process in its group, then waits for it to exit and its output and
+// log to end, each for at most killWait. One that does not by then is given up on: its calls fail, and
+// no one waits for it.
+func (d *Client) kill() {
+	_ = killGroup(d.proc)
+	select {
+	case <-d.exited:
+	case <-time.After(3 * killWait):
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for id, ch := range d.pending {
+			delete(d.pending, id)
+			close(ch)
+		}
+	}
 }
 
 // running reports whether d's process is still answering.
@@ -371,39 +458,67 @@ func (d *Client) running() bool {
 }
 
 func start(path string) (*Client, error) {
-	// The driver lives for the run, not for the call that happens to start it.
+	// The driver lives for the run, not for the call that happens to start it. It runs in a process
+	// group of its own, so a kill reaches what it starts too.
 	cmd := exec.CommandContext(context.Background(), path)
+	ownGroup(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
 	}
-	out, err := cmd.StdoutPipe()
+	// Its output goes to pipes cloud-nuke closes itself, rather than ones Wait closes, so Wait can say
+	// when the driver exited while its output is still read.
+	out, outW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
+	stderr, stderrW, err := os.Pipe()
 	if err != nil {
+		closeAll(out, outW)
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	cmd.Stdout, cmd.Stderr = outW, stderrW
+	err = cmd.Start()
+	closeAll(outW, stderrW)
+	if err != nil {
+		closeAll(in, out, stderr)
 		return nil, fmt.Errorf("starting the cloud driver %s: %w", path, err)
 	}
 	d := newClient(in)
 	d.proc = cmd.Process
 	d.exited = make(chan struct{})
-	logged := make(chan struct{})
+	logged, read := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(logged)
 		d.readLog(stderr)
 	}()
-	// The driver exits when its standard input closes, which happens when cloud-nuke exits or Close
-	// stops it. Wait closes the pipes, so it waits until both are read to the end, or it could drop an
-	// answer the driver wrote just before it exited. A call still waiting then fails with how the
-	// driver exited and the last it wrote to standard error.
 	go func() {
+		defer close(read)
 		d.read(out)
-		<-logged
+	}()
+	// The driver exits when its standard input closes, which happens when cloud-nuke exits or Close
+	// stops it. Its output is then read to the end, or an answer it wrote just before it exited could
+	// be lost. A process it started may hold the output open past it, so after killWait its group is
+	// killed and the pipes closed. A call still waiting then fails with how the driver exited and the
+	// last it wrote to standard error.
+	go func() {
 		_ = cmd.Wait()
+		select {
+		case <-read:
+		case <-time.After(killWait):
+			// No process can take the group's ID while one in the group lives.
+			_ = killGroup(cmd.Process)
+			closeAll(out, stderr)
+			<-read
+		}
+		select {
+		case <-logged:
+		case <-time.After(killWait):
+			_ = killGroup(cmd.Process)
+			closeAll(stderr)
+			<-logged
+		}
+		closeAll(out, stderr)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		d.exit = &exitedError{stderr: slices.Clone(d.stderr)}
@@ -420,6 +535,13 @@ func start(path string) (*Client, error) {
 		}
 	}()
 	return d, nil
+}
+
+// closeAll closes each of files, ignoring errors.
+func closeAll(files ...io.Closer) {
+	for _, f := range files {
+		_ = f.Close()
+	}
 }
 
 // readLog keeps the last lines the driver writes to standard error, for the error a call gets if the
@@ -599,6 +721,9 @@ func (d *Client) failure(ctx context.Context) error {
 	case <-d.exited:
 	case <-ctx.Done():
 		return err
+	case <-time.After(killWait):
+		// It closed its output but has not exited.
+		return err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -635,8 +760,40 @@ func (d *Client) TypeOf(id string) (string, bool) {
 
 // List lists typ in scopes, such as region names, or "all", with each resource's properties when
 // includeProperties is set. It returns every resource read, and the scopes the driver could not read, which
-// hold resources the run cannot see.
+// hold resources the run cannot see. It logs the scopes the driver could not list typ in.
 func (d *Client) List(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
+	found, every, err := d.list(ctx, typ, scopes, includeProperties)
+	if err != nil {
+		return nil, nil, err
+	}
+	var unread []Scope
+	disabled := map[string][]string{}
+	for _, sc := range every {
+		switch {
+		case sc.Unread():
+			unread = append(unread, sc)
+		case sc.Status == "disabled":
+			disabled[sc.Reason] = append(disabled[sc.Reason], sc.Scope)
+		}
+	}
+	for _, reason := range slices.Sorted(maps.Keys(disabled)) {
+		logDisabled(typ, reason, disabled[reason])
+	}
+	return found, unread, nil
+}
+
+// ListEveryScope lists typ as List does, but returns how the list went in every scope, ok and disabled
+// ones among them, and logs nothing about them, for a caller that judges each scope against what its
+// run asks for.
+func (d *Client) ListEveryScope(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
+	return d.list(ctx, typ, scopes, includeProperties)
+}
+
+// list sends a list of typ in scopes and returns every resource it read and how it went in each scope.
+// A list that lost a resource on the way could look complete, so it fails whole: when a resource it
+// sent cannot be read, or when what arrived differs from the count the driver answers. Every error in
+// what it returns reads as its cloud's, and each scope the driver did not read says why.
+func (d *Client) list(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
 	var result struct {
 		Count  *int    `json:"count"`
 		Scopes []Scope `json:"scopes"`
@@ -650,11 +807,7 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 	found, garbled := d.items[id], d.garbled[id]
 	delete(d.items, id)
 	delete(d.garbled, id)
-	for _, r := range found {
-		d.typeOf[r.ID] = r.Type
-	}
 	d.mu.Unlock()
-	// A list that lost a resource on the way could look complete, so it fails whole.
 	switch {
 	case err != nil:
 		return nil, nil, err
@@ -665,28 +818,23 @@ func (d *Client) List(ctx context.Context, typ string, scopes any, includeProper
 	case *result.Count != len(found):
 		return nil, nil, fmt.Errorf("the cloud driver's list of %s said it sent %d resources, but %d arrived", typ, *result.Count, len(found))
 	}
+	d.mu.Lock()
+	for _, r := range found {
+		d.typeOf[r.ID] = r.Type
+	}
+	d.mu.Unlock()
 	for _, r := range found {
 		d.own(r.ReadError)
 	}
-	var unread []Scope
-	disabled := map[string][]string{}
-	for _, sc := range result.Scopes {
-		switch {
-		case unreadStatus(sc.Status):
-			// The protocol has an unknown scope say why, but a status added later need not.
-			if sc.Error == nil {
-				sc.Error = &Error{Kind: "internal", Message: fmt.Sprintf("the cloud driver did not read %s in %s: it answered %s, with no reason", typ, sc.Scope, sc.Status)}
-			}
-			d.own(sc.Error)
-			unread = append(unread, sc)
-		case sc.Status == "disabled":
-			disabled[sc.Reason] = append(disabled[sc.Reason], sc.Scope)
+	for i := range result.Scopes {
+		sc := &result.Scopes[i]
+		// The protocol has an unknown scope say why, but a status added later need not.
+		if sc.Unread() && sc.Error == nil {
+			sc.Error = &Error{Kind: "internal", Message: fmt.Sprintf("the cloud driver did not read %s in %s: it answered %s, with no reason", typ, sc.Scope, sc.Status)}
 		}
+		d.own(sc.Error)
 	}
-	for reason, scopes := range disabled {
-		logDisabled(typ, reason, scopes)
-	}
-	return found, unread, nil
+	return found, result.Scopes, nil
 }
 
 // logDisabled says, once for a list, that the driver could not list typ in scopes, for reason. The
@@ -790,26 +938,32 @@ func expectOf(r Resource) map[string]any {
 // this client does not know, which the protocol says to read as unknown.
 func unreadStatus(status string) bool { return status != "ok" && status != "disabled" }
 
-// ListEveryScope lists typ as List does, but returns how the list went in every scope, ok and disabled
-// ones among them, and logs nothing about them, for a caller that judges each scope against what its
-// run asks for.
-func (d *Client) ListEveryScope(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
+// scopesCache holds a client's answer to scopes, once the driver gave one.
+type scopesCache struct {
+	scopesMu sync.Mutex
+	scopes   []Scope
+}
+
+// Scopes are the target's scopes, as the driver lists them: global, then on AWS every region, and on
+// Google Cloud every region and zone Compute Engine lists, which are none with the Compute Engine API
+// off. The driver reads them once a session, so a client asks only until it has an answer.
+func (d *Client) Scopes(ctx context.Context) ([]Scope, error) {
+	d.scopesMu.Lock()
+	defer d.scopesMu.Unlock()
+	if d.scopes != nil {
+		return d.scopes, nil
+	}
 	var result struct {
 		Scopes []Scope `json:"scopes"`
 	}
-	params := map[string]any{"type": typ, "scopes": scopes}
-	if includeProperties {
-		params["includeProperties"] = true
+	if err := d.call(ctx, "scopes", map[string]any{}, &result); err != nil {
+		return nil, fmt.Errorf("asking the cloud driver for the target's scopes: %w", err)
 	}
-	id, err := d.request(ctx, "list", params, &result)
-	d.mu.Lock()
-	found := d.items[id]
-	delete(d.items, id)
-	d.mu.Unlock()
-	if err != nil {
-		return nil, nil, err
+	for _, sc := range result.Scopes {
+		d.own(sc.Error)
 	}
-	return found, result.Scopes, nil
+	d.scopes = result.Scopes
+	return d.scopes, nil
 }
 
 // Unread reports whether sc is a scope the list could not finish, which may hold resources it did

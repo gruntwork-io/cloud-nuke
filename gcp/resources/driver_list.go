@@ -14,25 +14,12 @@ import (
 	"github.com/gruntwork-io/cloud-nuke/resource"
 )
 
-// NewGeneric is a resource type of its own for the GCP cloud driver's type t, named as t.Names says,
-// which lists and deletes t's resources through the driver. Its config section's filters match the
-// name, labels and creation time the driver reports, and it leaves out what the driver says cannot be
-// deleted. --region keeps the resources in the locations it names.
-func NewGeneric(t clouddriver.Type) GcpResource {
-	name, key := t.Names()
-	scope := LocationAppliedByLister
-	if t.Global() {
-		scope = LocationNone
-	}
-	return throughDriver(name, 0, func(c config.Config) config.ResourceType { return c.Section(key) }, scope, t.Type, driverOptions{})
-}
-
 // throughDriver is a resource type named name that lists and deletes driverType's resources through
 // the GCP cloud driver, in batches of batch, with the config section configGetter reads. Its filters
 // match what o says, and it leaves out what the driver says cannot be deleted. --region keeps the
 // resources in the locations it names. A location the driver could not read is left with a warning,
 // as judgeScopes says.
-func throughDriver(name string, batch int, configGetter func(config.Config) config.ResourceType, scope LocationScope, driverType string, o driverOptions) *GcpResourceAdapter[*clouddriver.Client] {
+func throughDriver(name string, batch int, configGetter func(config.Config) config.ResourceType, scope LocationScope, driverType string, o driverOptions) GcpResource {
 	var known clouddriver.IDs
 	var filter GcpConfig
 	// depth is how deep each resource the list found lies along o.parentProp, by its name.
@@ -56,7 +43,8 @@ func throughDriver(name string, batch int, configGetter func(config.Config) conf
 			if err != nil {
 				return nil, err
 			}
-			if err = judgeScopes(driverType, scopes, o.keepsScope(filter, livesInZones(ctx, d, driverType))); err != nil {
+			regionsShown := func() bool { return showsRegions(ctx, d) }
+			if err = judgeScopes(driverType, scopes, o.keepsScope(filter, livesInZones(ctx, d, driverType)), regionsShown); err != nil {
 				return nil, err
 			}
 			depth = o.depths(found)
@@ -116,16 +104,37 @@ func scopeMatchesLocationFilter(cfg GcpConfig, scope string) bool {
 	return cfg.MatchesLocationFilter(scope)
 }
 
+// otherScope is the scope a list names for every location of the type it names no scope for: each
+// location Google may serve a type whose API publishes no list of its locations, or, with the Compute
+// Engine API off, each region and zone the driver could not learn.
+const otherScope = "other"
+
 // keepsScope reports whether a scope a list reports may hold a resource the run takes: one --region
 // keeps, or any when the location is read from a property, since such a resource may be in any scope.
-// A zone holds none of a type that never lives in one, whatever the driver says of it.
+// The scope other may hold any location, the ones --region names among them, so every run keeps it. A
+// zone holds none of a type that never lives in one, whatever the driver says of it.
 func (o driverOptions) keepsScope(filter GcpConfig, zonal bool) func(scope string) bool {
 	return func(scope string) bool {
-		if !zonal && zoneName.MatchString(scope) {
+		switch {
+		case scope == otherScope:
+			return true
+		case !zonal && zoneName.MatchString(scope):
 			return false
 		}
 		return o.locationProp != "" || scopeMatchesLocationFilter(filter, scope)
 	}
+}
+
+// showsRegions reports whether the project's scopes, as the driver lists them, hold the regions and
+// zones Compute Engine lists, which they lack when the Compute Engine API is off. It is false when the
+// driver cannot say.
+func showsRegions(ctx context.Context, d *clouddriver.Client) bool {
+	scopes, err := d.Scopes(ctx)
+	if err != nil {
+		logging.Debugf("[cloud driver] %v", err)
+		return false
+	}
+	return slices.ContainsFunc(scopes, func(sc clouddriver.Scope) bool { return sc.Scope != "global" })
 }
 
 // livesInZones reports whether the driver says driverType's resources may live in a zone, or true when
@@ -157,14 +166,23 @@ func (e APIDisabledError) Error() string {
 // judgeScopes says how a list of typ went in the scopes keeps holds, as cloud-nuke's own code for Cloud
 // Run services and Artifact Registry repositories says it of their locations. A scope the driver could
 // not read is left with a warning, and fails the type only when the driver read none. A type the
-// driver read in no scope and found its API off in is an APIDisabledError. A disabled scope that may
-// hold resources is warned of; one where Google does not offer the type is not, nor is the scope other,
-// which stands for the locations a type that publishes none may have, nor any scope keeps leaves out.
-func judgeScopes(typ string, scopes []clouddriver.Scope, keeps func(scope string) bool) error {
+// driver read in no scope and found its API off in, the scope other among them, is an
+// APIDisabledError. A disabled scope that may hold resources is warned of; one where Google does not
+// offer the type is not, nor any scope keeps leaves out. The scope other, where the driver names no
+// location, is warned of once when regionsShown finds the project's scopes lack Compute Engine's
+// regions, since resources may then be anywhere the list did not name; with them, it stands only for
+// locations Google may serve beyond them, and is not.
+func judgeScopes(typ string, scopes []clouddriver.Scope, keeps func(scope string) bool, regionsShown func() bool) error {
 	read := 0
 	var unread []clouddriver.Scope
 	hidden := map[string][]string{}
+	// unnamed says the scope other may hold resources the driver names no location for.
+	unnamed := false
+	named := 0
 	for _, sc := range scopes {
+		if sc.Scope != otherScope {
+			named++
+		}
 		if !keeps(sc.Scope) {
 			if sc.Status != "ok" {
 				logging.Debugf("[cloud driver] did not list %s in %s, which this run leaves out (%s %s)", typ, sc.Scope, sc.Status, sc.Reason)
@@ -177,10 +195,12 @@ func judgeScopes(typ string, scopes []clouddriver.Scope, keeps func(scope string
 		case sc.Unread():
 			logging.Debugf("[cloud driver] could not list %s in %s: %v", typ, sc.Scope, scopeError(sc))
 			unread = append(unread, sc)
-		case sc.Reason == "notOffered", sc.Reason == "locationNotListed" && sc.Scope == "other":
+		case sc.Reason == "notOffered", sc.Scope == otherScope && sc.Reason == "locationNotListed" && regionsShown():
 			logging.Debugf("[cloud driver] did not list %s in %s (%s)", typ, sc.Scope, sc.Reason)
+		case sc.Scope == otherScope && sc.Reason == "locationNotListed":
+			unnamed = true
 		default:
-			hidden[sc.Reason] = append(hidden[sc.Reason], sc.Scope)
+			hidden[sc.Reason] = append(hidden[sc.Reason], placeOf(sc.Scope))
 		}
 	}
 	if read == 0 && len(unread) > 0 {
@@ -200,7 +220,22 @@ func judgeScopes(typ string, scopes []clouddriver.Scope, keeps func(scope string
 	for _, reason := range slices.Sorted(maps.Keys(hidden)) {
 		logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, strings.Join(hidden[reason], ", "), reason)
 	}
+	if unnamed {
+		where := fmt.Sprintf("the %d locations", named)
+		if named == 1 {
+			where = "the 1 location"
+		}
+		logging.Warnf("[cloud driver] listed %s only in %s the driver names, as the project shows no Compute Engine regions; any in other locations are left alone (locationNotListed)", typ, where)
+	}
 	return nil
+}
+
+// placeOf names scope for a person: the scope other as the locations it stands for.
+func placeOf(scope string) string {
+	if scope == otherScope {
+		return "other locations"
+	}
+	return scope
 }
 
 // scopeError is why the driver could not read sc, which a status the client does not know may not say.
