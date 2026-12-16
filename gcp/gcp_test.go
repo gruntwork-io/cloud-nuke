@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/stretchr/testify/assert"
 )
@@ -58,4 +59,20 @@ func TestGetAllResources_RefusesASectionNoTypeReads(t *testing.T) {
 	cfg := config.Config{Generic: map[string]*config.ResourceType{"GcpComputeFirewal": {}}}
 	_, err := GetAllResources(context.Background(), &Query{ProjectID: "p"}, cfg, nil)
 	assert.ErrorContains(t, err, "GcpComputeFirewal")
+}
+
+// With the driver, a GCP run refuses only an unknown section shaped as a GCP generic type's key, so a
+// file can hold the AWS run's generic sections too. With none, it refuses every unknown section, since
+// one of AWS's shape may be a misspelled section of a GCP type of cloud-nuke's own.
+func TestAGCPRunChecksTheSectionsItCouldHaveMeant(t *testing.T) {
+	disk := clouddriver.Type{Type: "compute.googleapis.com/Disk", Methods: []string{"list", "delete"}, ScopeKinds: []string{"zone"}, Taggable: true}
+	cfg := config.Config{Generic: map[string]*config.ResourceType{"EC2ClientVpnEndpoint": {}, "GcpComputeDisk": {}}}
+
+	t.Setenv(clouddriver.EnvVar("gcp"), "/path/to/cloud-driver-gcp")
+	assert.NoError(t, checkSections(cfg, []clouddriver.Type{disk}))
+	assert.ErrorContains(t, checkSections(cfg, nil), "GcpComputeDisk")
+
+	t.Setenv(clouddriver.EnvVar("gcp"), "")
+	misspelled := config.Config{Generic: map[string]*config.ResourceType{"GCSBuckets": {}}}
+	assert.ErrorContains(t, checkSections(misspelled, nil), "GCSBuckets")
 }

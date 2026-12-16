@@ -72,11 +72,9 @@ A delete the driver says something still depends on warns, a throttled one pause
 
 `CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
-- A type whose Google API is off in the project lists nothing, even when the run names the type, where cloud-nuke's own code fails a type the run names.
-- A location the driver cannot read fails the type, where cloud-nuke's own code for Cloud Run services and Artifact Registry repositories warns and lists the other locations, and fails only when it can read none.
+- A location the driver cannot read is warned of and the others are listed, and the type fails only when the driver can read none of the locations `--region` keeps. cloud-nuke's own code does this only for Cloud Run services and Artifact Registry repositories, and fails the other types.
 - A Cloud Run service already being deleted is left out.
 - A Compute Engine VM that a managed instance group owns is left out, where cloud-nuke's own code deletes it and the group makes it again.
-- The labels of a Cloud Function or a Cloud Storage bucket count, including `cloud-nuke-excluded`, where cloud-nuke's own code ignores them.
 
 ### Adding or Moving a Type
 
@@ -145,9 +143,11 @@ A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_re
 | `NameFromRelativeName()` | Has `names_regex` match the relative name, such as `projects/p/locations/l/functions/f`, rather than the short name. | `cloud-function` |
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. The list reads each resource once more. | `cloud-function` |
 | `IdentifyByName()` | Reports a resource by its short name. The delete still uses the driver's ID. | `gcs-bucket` |
-| `LocationFromProperty(path)` | Has `--region` match the location at `path`, in any case, rather than the driver's scope. A scope the driver cannot read then fails the type whatever `--region` names. The list reads each resource once more. | `gcs-bucket` |
+| `LocationFromProperty(path)` | Has `--region` match the location at `path`, in any case, rather than the driver's scope. Every scope then counts as one `--region` keeps, so one the driver cannot read is warned of whatever `--region` names. The list reads each resource once more. | `gcs-bucket` |
 | `SkipNamed(names...)` | Leaves out a resource whose short name is one of `names`. | `artifact-registry` |
 | `FirstSeenAge()` | Dates a resource the driver reports no creation time for by its `cloud-nuke-first-seen` label, in seconds since 1970, which the first run that sees it stamps through the driver's update of its `labels`. `--exclude-first-seen` turns the label off. | `gcp-pubsub-topic` |
+| `IgnoreLabels()` | Has the config's filters see no labels, so `cloud-nuke-excluded` leaves nothing out and an include tag rule takes nothing. | `gcs-bucket` |
+| `WarnProtected(path, noun, product)` | Warns once of the resources left out because their deletion protection, the boolean at `path`, is on. A list that reads no properties reads only those resources once more. | `compute-instance` |
 | `DeleteDeepestFirst(path)` | Deletes in rounds, one driver delete call each, the deepest first, where a resource's depth is how many resources of its type it reaches through the property at `path`, which names another by its name, after any prefix that ends in `:`. Warns when the run leaves out a resource that names one it deletes. The list reads each resource once more. | `cloud-sql-instance` |
 
 ### Generic Types
@@ -156,6 +156,7 @@ With a driver set, every other type the driver can both list and delete, and who
 
 ```bash
 CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go aws --list-resource-types
+CLOUD_NUKE_DRIVER_GCP=/path/to/cloud-driver-gcp go run main.go gcp --list-resource-types --project-id my-project
 CLOUD_NUKE_DRIVER_GCP=/path/to/cloud-driver-gcp go run main.go inspect-gcp --project-id my-project --resource-type gcp-compute-disk
 ```
 
@@ -176,7 +177,7 @@ A driver type gets no generic type when a cloud-nuke type already covers it: one
 
 A driver type whose resources carry no tags, or no labels on Google Cloud, gets no generic type either: the `cloud-nuke-excluded` tag cannot protect such a resource, and many such types are parts of another resource, such as a route in a route table. Each of cloud-nuke's own types is reviewed by a person; generic types are not.
 
-The config file loads a section that no field of `config.Config` names, and a run refuses any such section that none of its resource types reads, so a misspelled key still fails. `gcp --list-resource-types` shows only cloud-nuke's own GCP types, since the driver needs a project before it describes its types.
+The config file loads a section that no field of `config.Config` names when its key has the shape of a generic type's key: one that starts with `Gcp` is GCP's, one that starts with `Azure` is Azure's, and any other of letters and digits that starts with a capital is AWS's. A key of no such shape fails at load. Each cloud's run refuses a section of its own shape that none of its resource types reads, so a misspelled key still fails, and leaves a section of another cloud's shape to that cloud's run, so one file can hold the generic sections of both clouds. A `gcp` run with no driver refuses every such section, as before generic types, since one of AWS's shape may be a misspelled section of a GCP type, such as `GCSBuckets`; with the driver set, it leaves that section to the `aws` run.
 
 ## Formatting
 

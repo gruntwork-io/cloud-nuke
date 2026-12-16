@@ -77,7 +77,8 @@ func TestADriverBackedGCPTypeIsTheSameTypeToAUser(t *testing.T) {
 }
 
 // A Cloud Function is matched by its relative name and dated by its updateTime, as cloud-nuke's own
-// code does, so a first-generation one, which has no createTime, still has an age.
+// code does, so a first-generation one, which has no createTime, still has an age, and its labels do
+// not count.
 func TestCloudFunctionsMatchTheRelativeNameAndTheUpdateTime(t *testing.T) {
 	old, recent := time.Now().Add(-48*time.Hour), time.Now()
 	function := func(name string, created *time.Time, updated time.Time) clouddriver.Resource {
@@ -86,11 +87,14 @@ func TestCloudFunctionsMatchTheRelativeNameAndTheUpdateTime(t *testing.T) {
 			Properties: json.RawMessage(`{"updateTime":"` + updated.UTC().Format(time.RFC3339Nano) + `"}`),
 		}
 	}
+	labelled := function("test-labelled", &old, old)
+	labelled.Tags = map[string]string{"cloud-nuke-excluded": "true"}
 	r := driverBackedOf(t, NewCloudFunctions(), "cloudfunctions.googleapis.com/Function", []clouddriver.Resource{
 		function("test-gen1", nil, old),
 		function("test-updated", &old, recent),
 		function("other", &old, old),
-	}, GcpConfig{}, NameFromRelativeName(), TimeFromProperty("updateTime"))
+		labelled,
+	}, GcpConfig{}, NameFromRelativeName(), TimeFromProperty("updateTime"), IgnoreLabels())
 
 	cutoff := time.Now().Add(-24 * time.Hour)
 	cfg := config.Config{CloudFunction: config.ResourceType{
@@ -99,11 +103,13 @@ func TestCloudFunctionsMatchTheRelativeNameAndTheUpdateTime(t *testing.T) {
 	}}
 	ids, err := r.GetAndSetIdentifiers(context.Background(), cfg)
 	require.NoError(t, err)
-	require.Equal(t, []string{"projects/p/locations/us-central1/functions/test-gen1"}, ids)
+	// Its labels do not count, as they do not for cloud-nuke's own code.
+	require.Equal(t, []string{"projects/p/locations/us-central1/functions/test-gen1", "projects/p/locations/us-central1/functions/test-labelled"}, ids)
 }
 
 // A bucket is reported by its bare name and kept by --region on its location, in any case, as
-// cloud-nuke's own code does, though the driver puts every bucket in global. Its labels now count.
+// cloud-nuke's own code does, though the driver puts every bucket in global. Its labels do not count,
+// as they do not for cloud-nuke's own code, so cloud-nuke-excluded leaves no bucket out.
 func TestGCSBucketsAreReportedByNameAndKeptByTheirLocation(t *testing.T) {
 	const typ = "storage.googleapis.com/Bucket"
 	bucket := func(name, location string, labels map[string]string) clouddriver.Resource {
@@ -117,17 +123,24 @@ func TestGCSBucketsAreReportedByNameAndKeptByTheirLocation(t *testing.T) {
 			bucket("test-europe", "EUROPE-WEST1", map[string]string{}),
 		}
 	}
-	opts := []DriverBackedOption{IdentifyByName(), LocationFromProperty("location")}
+	opts := []DriverBackedOption{IdentifyByName(), LocationFromProperty("location"), IgnoreLabels()}
 	r := driverBackedOf(t, NewGCSBuckets(), typ, fixtures(), GcpConfig{Locations: []string{"us-central1"}}, opts...)
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
-	require.Equal(t, []string{"test-central"}, ids)
+	require.Equal(t, []string{"test-central", "test-kept"}, ids)
 
-	results, err := r.Nuke(context.Background(), ids)
+	results, err := r.Nuke(context.Background(), ids[:1])
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.NoError(t, results[0].Error)
 	require.Equal(t, []string{"//storage.googleapis.com/b/test-central"}, clouddrivertest.Deleted(t))
+
+	// An include tag rule takes no bucket, as it takes none through cloud-nuke's own code.
+	byTag := config.Config{GCSBucket: config.ResourceType{IncludeRule: config.FilterRule{Tags: map[string]config.Expression{"team": {RE: *regexp.MustCompile(".*")}}}}}
+	r = driverBackedOf(t, NewGCSBuckets(), typ, fixtures(), GcpConfig{}, opts...)
+	ids, err = r.GetAndSetIdentifiers(context.Background(), byTag)
+	require.NoError(t, err)
+	require.Empty(t, ids)
 
 	// Any bucket may be in global, so an unread global fails the type whatever --region names.
 	unread := append(fixtures(), clouddriver.Resource{NativeID: "b/unreadable", Scope: "global"})
@@ -217,13 +230,24 @@ func TestCloudSQLDeletesReplicasBeforeTheirPrimary(t *testing.T) {
 			instance("protected", "us-central1", "", false),
 		}
 	}
-	opts := []DriverBackedOption{IdentifyByName(), LocationFromProperty("region"), DeleteDeepestFirst("masterInstanceName")}
+	protect := func(rs []clouddriver.Resource) []clouddriver.Resource {
+		for i := range rs {
+			if rs[i].Name == "protected" {
+				rs[i].Properties = json.RawMessage(`{"region":"us-central1","settings":{"deletionProtectionEnabled":true}}`)
+			}
+		}
+		return rs
+	}
+	opts := []DriverBackedOption{IdentifyByName(), LocationFromProperty("region"), DeleteDeepestFirst("masterInstanceName"), WarnProtected("settings.deletionProtectionEnabled", "Cloud SQL instances", "Cloud SQL")}
 	id := func(name string) string { return "//sqladmin.googleapis.com/projects/p/instances/" + name }
 
-	r := driverBackedOf(t, NewCloudSQLInstances(), typ, fixtures(), GcpConfig{}, opts...)
-	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	r := driverBackedOf(t, NewCloudSQLInstances(), typ, protect(fixtures()), GcpConfig{}, opts...)
+	var ids []string
+	var err error
+	said := captureCloudSQLWarnings(t, func() { ids, err = r.GetAndSetIdentifiers(context.Background(), config.Config{}) })
 	require.NoError(t, err)
 	require.Equal(t, []string{"cascade", "replica", "primary", "other"}, ids)
+	require.Contains(t, said, "Leaving 1 Cloud SQL instances alone: they carry deletion protection, which Cloud SQL refuses to delete through.")
 	results, err := r.Nuke(context.Background(), ids)
 	require.NoError(t, err)
 	require.Len(t, results, 4)
@@ -233,7 +257,7 @@ func TestCloudSQLDeletesReplicasBeforeTheirPrimary(t *testing.T) {
 	// that the primary may fail to delete.
 	cfg := config.Config{GcpCloudSQLInstance: config.ResourceType{ExcludeRule: config.FilterRule{NamesRegExp: []config.Expression{{RE: *regexp.MustCompile("^replica$")}}}}}
 	r = driverBackedOf(t, NewCloudSQLInstances(), typ, fixtures(), GcpConfig{Locations: []string{"us-central1"}}, opts...)
-	said := captureCloudSQLWarnings(t, func() {
+	said = captureCloudSQLWarnings(t, func() {
 		ids, err = r.GetAndSetIdentifiers(context.Background(), cfg)
 	})
 	require.NoError(t, err)
@@ -242,6 +266,34 @@ func TestCloudSQLDeletesReplicasBeforeTheirPrimary(t *testing.T) {
 	_, err = r.Nuke(context.Background(), ids)
 	require.NoError(t, err)
 	require.Equal(t, [][]string{{id("cascade")}, {id("primary")}}, clouddrivertest.DeleteCalls(t))
+}
+
+// A compute instance whose deletion protection is on is left out with one warning for the type, as
+// cloud-nuke's own code warns, and one the driver cannot delete for another reason, such as a managed
+// instance group's, is not counted. The list asks for no properties, so only those it leaves out are
+// read again for theirs.
+func TestProtectedComputeInstancesAreWarnedOfOnce(t *testing.T) {
+	instance := func(zone, name string, deletable, protected bool) clouddriver.Resource {
+		return clouddriver.Resource{
+			NativeID: "projects/p/zones/" + zone + "/instances/" + name, Scope: zone, Name: name, Tags: map[string]string{}, Deletable: deletable,
+			NotDeletableReason: map[bool]string{false: "not deletable"}[deletable],
+			Properties:         json.RawMessage(`{"deletionProtection":` + strconv.FormatBool(protected) + `}`),
+		}
+	}
+	r := driverBackedOf(t, NewComputeInstances(), "compute.googleapis.com/Instance", []clouddriver.Resource{
+		instance("us-central1-a", "vm", true, false),
+		instance("us-central1-a", "locked-1", false, true),
+		instance("us-central1-b", "locked-2", false, true),
+		instance("us-central1-a", "group-member", false, false),
+		instance("europe-west1-b", "locked-elsewhere", false, true),
+	}, GcpConfig{Locations: []string{"us-central1"}}, WarnProtected("deletionProtection", "compute instances", "Compute Engine"))
+	var ids []string
+	var err error
+	said := captureCloudSQLWarnings(t, func() { ids, err = r.GetAndSetIdentifiers(context.Background(), config.Config{}) })
+	require.NoError(t, err)
+	require.Equal(t, []string{"projects/p/zones/us-central1-a/instances/vm"}, ids)
+	require.Equal(t, 1, strings.Count(said, "Leaving"), said)
+	require.Contains(t, said, "Leaving 2 compute instances alone: they carry deletion protection, which Compute Engine refuses to delete through.")
 }
 
 // A type with no location refuses --region through the driver as it does through cloud-nuke's own code.

@@ -115,9 +115,10 @@ func TestARegionFilterKeepsAZoneOfTheRegionButNoRegionThatSharesItsPrefix(t *tes
 	}
 }
 
-// A scope the driver could not read fails the type only when --region keeps it: one outside the
-// filter holds nothing the run would take, so the rest of the type is still listed.
-func TestAGenericGCPTypeFailsOnlyForAnUnreadScopeTheFilterKeeps(t *testing.T) {
+// A scope the driver could not read is left with a warning, as cloud-nuke's own code leaves a Cloud
+// Run region it could not list, and fails the type only when the driver read no scope --region keeps.
+// One outside the filter holds nothing the run would take, so it is not warned of.
+func TestAnUnreadGCPScopeIsWarnedOfAndFailsTheTypeOnlyWhenNoneWasRead(t *testing.T) {
 	typ := clouddriver.Type{Type: "compute.googleapis.com/Address", ScopeKinds: []string{"region"}, Methods: []string{"list", "delete"}, Taggable: true}
 	fixtures := func() []clouddriver.Resource {
 		return []clouddriver.Resource{
@@ -125,14 +126,86 @@ func TestAGenericGCPTypeFailsOnlyForAnUnreadScopeTheFilterKeeps(t *testing.T) {
 			{NativeID: "projects/p/regions/europe-west1/addresses/unreadable", Scope: "europe-west1"},
 		}
 	}
-	r := genericOf(t, typ, fixtures(), GcpConfig{Locations: []string{"us-central1"}})
-	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	for _, c := range []struct {
+		cfg  GcpConfig
+		warn string
+	}{
+		{GcpConfig{}, "could not list compute.googleapis.com/Address in 1 of 2 locations (europe-west1), so any there are left alone"},
+		{GcpConfig{Locations: []string{"us-central1"}}, ""},
+		{GcpConfig{ExcludeLocations: []string{"europe-west1"}}, ""},
+	} {
+		r := genericOf(t, typ, fixtures(), c.cfg)
+		var ids []string
+		var err error
+		said := captureCloudSQLWarnings(t, func() { ids, err = r.GetAndSetIdentifiers(context.Background(), config.Config{}) })
+		require.NoError(t, err, "%+v", c.cfg)
+		require.Equal(t, []string{"projects/p/regions/us-central1/addresses/a"}, ids, "%+v", c.cfg)
+		if c.warn == "" {
+			require.NotContains(t, said, "europe-west1", "%+v", c.cfg)
+		} else {
+			require.Contains(t, said, c.warn)
+		}
+	}
+
+	r := genericOf(t, typ, fixtures(), GcpConfig{Locations: []string{"europe-west1"}})
+	_, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.ErrorContains(t, err, "could not read compute.googleapis.com/Address in any of the 1 locations")
+}
+
+// A zone holds nothing of a type that never lives in one, so a zone the driver could not read is
+// neither warned of nor counted for such a type, though --region keeps it.
+func TestAnUnreadZoneIsIgnoredForATypeThatNeverLivesInOne(t *testing.T) {
+	typ := clouddriver.Type{Type: "compute.googleapis.com/Address", ScopeKinds: []string{"region"}, Methods: []string{"list", "delete"}, Taggable: true}
+	clouddrivertest.UseTypes(t, []clouddriver.Type{typ})
+	r := genericOf(t, typ, []clouddriver.Resource{
+		{NativeID: "projects/p/regions/us-central1/addresses/a", Scope: "us-central1", Name: "a", Tags: map[string]string{}, Deletable: true},
+		{NativeID: "projects/p/zones/us-central1-b/addresses/unreadable", Scope: "us-central1-b"},
+	}, GcpConfig{Locations: []string{"us-central1"}})
+	var ids []string
+	var err error
+	said := captureCloudSQLWarnings(t, func() { ids, err = r.GetAndSetIdentifiers(context.Background(), config.Config{}) })
 	require.NoError(t, err)
 	require.Equal(t, []string{"projects/p/regions/us-central1/addresses/a"}, ids)
+	require.NotContains(t, said, "us-central1-b")
+}
 
-	for _, cfg := range []GcpConfig{{Locations: []string{"europe-west1"}}, {}} {
-		r = genericOf(t, typ, fixtures(), cfg)
-		_, err = r.GetAndSetIdentifiers(context.Background(), config.Config{})
-		require.ErrorContains(t, err, "could not read", "%+v", cfg)
+// A disabled scope is judged against what the run asks for: one --region leaves out, one where Google
+// does not offer the type, and the scope other, which stands for every location a type that publishes
+// none may have, are not warned of; any other that may hold resources is. A type whose API is off
+// wherever the driver looked is an APIDisabledError, which the run reports only for a type the user
+// named, as it does for cloud-nuke's own code.
+func TestDisabledGCPScopesAreJudgedAgainstTheRun(t *testing.T) {
+	disabled := func(scope, reason string) clouddriver.Scope {
+		return clouddriver.Scope{Scope: scope, Status: "disabled", Reason: reason}
 	}
+	ok := func(scope string) clouddriver.Scope { return clouddriver.Scope{Scope: scope, Status: "ok"} }
+	keeps := driverOptions{}.keepsScope(GcpConfig{Locations: []string{"us-central1", "other", "us-east1"}}, true)
+
+	var err error
+	said := captureCloudSQLWarnings(t, func() {
+		err = judgeScopes("run.googleapis.com/Service", []clouddriver.Scope{
+			ok("us-central1"),
+			disabled("europe-west1", "regionNotEnabled"),
+			disabled("asia-east1", "locationNotListed"),
+			disabled("other", "locationNotListed"),
+			disabled("us-west1", "notOffered"),
+			disabled("us-east1", "regionNotEnabled"),
+		}, keeps)
+	})
+	require.NoError(t, err)
+	require.Contains(t, said, "could not list run.googleapis.com/Service in us-east1 (regionNotEnabled); any there are left alone")
+	for _, quiet := range []string{"europe-west1", "asia-east1", "other", "us-west1"} {
+		require.NotContains(t, said, quiet)
+	}
+
+	all := driverOptions{}.keepsScope(GcpConfig{}, true)
+	err = judgeScopes("run.googleapis.com/Service", []clouddriver.Scope{disabled("us-central1", "apiDisabled"), disabled("europe-west1", "apiDisabled"), disabled("us-west1", "notOffered")}, all)
+	require.ErrorAs(t, err, &APIDisabledError{})
+
+	// An API off in one scope that another was read in is a scope that may hold resources.
+	said = captureCloudSQLWarnings(t, func() {
+		err = judgeScopes("run.googleapis.com/Service", []clouddriver.Scope{ok("us-central1"), disabled("europe-west1", "apiDisabled")}, all)
+	})
+	require.NoError(t, err)
+	require.Contains(t, said, "could not list run.googleapis.com/Service in europe-west1 (apiDisabled)")
 }
