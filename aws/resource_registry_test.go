@@ -77,7 +77,8 @@ func TestRegisteredResources_RegionalContainsExpectedResources(t *testing.T) {
 // A moved type whose cloud-nuke code filters on its own tags keeps that code where the driver reports
 // no tags for its type, since through the driver no tag, cloud-nuke-excluded among them, could keep
 // one of its resources, as for an EventBridge schedule, a Macie session or a launch template whose
-// driver type reports none. A type whose code reads no tags, such as a launch configuration, an
+// driver type reports none, or a CloudWatch alarm, whose composite alarms have tags while the metric
+// alarms its AlsoList names report none. A type whose code reads no tags, such as a launch configuration, an
 // EventBridge archive, whose tags AWS refuses to read, and a Lambda layer version, filtered on its
 // layer's tags, move all the same, as does a type the driver reports tags for.
 func TestATypeFilteredOnTagsTheDriverDoesNotReportKeepsItsOwnCode(t *testing.T) {
@@ -99,12 +100,15 @@ func TestATypeFilteredOnTagsTheDriverDoesNotReportKeepsItsOwnCode(t *testing.T) 
 		typ("AWS::Lambda::Layer", true),
 		typ("AWS::Events::Rule", true),
 		typ("AWS::EC2::Instance", true),
+		typ("AWS::CloudWatch::CompositeAlarm", true),
+		typ("AWS::CloudWatch::Alarm", false),
 	})
 	cfg, _ := standIn(t, nil)
 	types, err := resources.DriverTypes(context.Background(), cfg)
 	require.NoError(t, err)
 	want := map[string]bool{
 		"event-bridge-schedule": true,
+		"cloudwatch-alarm":      true,
 		"macie-member":          true,
 		"launch-template":       true,
 		"launch-configuration":  false,

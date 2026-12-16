@@ -265,9 +265,9 @@ func moversFor(types []clouddriver.Type) (
 // ownCodeFor returns whether a type keeps cloud-nuke's own code, given the driver's types: when the
 // driver does not report its driver type, or a type its AlsoList names, as one it both lists and
 // deletes, since through the driver some of its resources could not be found or deleted; or when its
-// cloud-nuke code filters on tags that the driver reports none of, since through the driver no tag,
-// cloud-nuke-excluded among them, could keep one of its resources. It says why once a type, in a debug
-// line. Without types, every type moves.
+// cloud-nuke code filters on tags that the driver reports none of, for its driver type or any type
+// its AlsoList names, since through the driver no tag, cloud-nuke-excluded among them, could keep
+// such a resource. It says why once a type, in a debug line. Without types, every type moves.
 func ownCodeFor(types []clouddriver.Type) func(resources.AwsResource, string, []resources.DriverBackedOption) bool {
 	known := map[string]clouddriver.Type{}
 	for _, t := range types {
@@ -283,17 +283,21 @@ func ownCodeFor(types []clouddriver.Type) func(resources.AwsResource, string, []
 		if types == nil {
 			return false
 		}
-		for _, typ := range resources.ListedDriverTypes(driverType, opts...) {
+		listed := resources.ListedDriverTypes(driverType, opts...)
+		for _, typ := range listed {
 			if t, ok := known[typ]; !ok || !t.ListsAndDeletes() {
 				return keep(r, "the driver does not both list and delete %s", typ)
 			}
 		}
-		tagged, ok := tagsOf[driverType]
-		if !ok {
-			tagged = driverType
+		// A type whose code filters on its own resources' tags needs them for every type it lists.
+		tagged := listed
+		if other, ok := tagsOf[driverType]; ok {
+			tagged = []string{other}
 		}
-		if t, ok := known[tagged]; ok && !t.Taggable {
-			return keep(r, "the driver reports no tags for %s, so no tag could keep one of its resources", tagged)
+		for _, typ := range tagged {
+			if t, ok := known[typ]; ok && !t.Taggable {
+				return keep(r, "the driver reports no tags for %s, so no tag could keep one of its resources", typ)
+			}
 		}
 		return false
 	}
