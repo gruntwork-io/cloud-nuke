@@ -63,7 +63,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 - A Route 53 traffic policy is deleted with all its versions in one run, where cloud-nuke's own code deletes its latest version each run.
 - A Lambda layer version is reported by its ARN and aged by its own creation time, where cloud-nuke's own code reports `name:version` and ages every version by its layer's newest.
 - AWS Support's service-linked role, which AWS lets no one delete, is left out, where cloud-nuke's own code lists it and its delete fails.
-- An AMI is deregistered together with the snapshots only it uses, in one call, where cloud-nuke's own code deletes each snapshot afterwards and logs the ones another AMI still uses.
+- A VPC's delete does not detach a network interface from an instance first, so one still attached fails the VPC's delete, where cloud-nuke's own code force-detaches it.
+- An EventBridge rule another AWS service manages fails its delete, where cloud-nuke's own code deletes it with `Force`.
 - A KMS key is scheduled for deletion with its own pending window, 30 days by default, where cloud-nuke's own code asks for 7.
 - A multi-Region replica KMS key belongs to the generic type `kms-replica-key`, which matches it by its key ID rather than its aliases, where cloud-nuke's own code lists it as a `kms-customer-key`.
 - A network interface or placement group the config leaves out by name or tag gets no first-seen tag, where cloud-nuke's own code stamps it, so a later run that takes it ages it from that run.
@@ -109,8 +110,12 @@ The options:
 | `NameFromPropertyWithout(path, prefix)` | Has `names_regex` match the property at `path` without `prefix`. | `oidc-provider` |
 | `OnlyWhen(path, values...)` | Lists a resource only when its property at `path` is one of `values`. | `grafana` |
 | `SkipWhen(path, values...)` | Leaves out a resource whose property at `path` is one of `values`. | `rds-cluster-snapshot` |
-| `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted. A failure there is logged and the delete goes on. | `ec2` |
+| `SkipWhenTagged(key, value)` | Leaves out a resource whose tag `key` is `value`. | `ami` |
+| `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted, or that references, or is named by, one of another such type it deletes. A failure there is logged and the delete goes on. | `ec2` |
 | `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`. | `security-group` |
+| `AlsoDeleteMatching(type, theirs, ours, spare...)` | First deletes, through the driver, each resource of `type` in the region whose property at `theirs` holds a value one being deleted holds at `ours`, unless a `spare` function finds it. Either path may pass through lists. A failure there is logged and the delete goes on. | `ebs-snapshot` |
+| `ThenDelete(type, theirs, ours)` | After the delete, deletes through the driver each resource of `type` in the region whose property at `theirs` holds a value a deleted resource held at `ours`, unless a resource of this type still holds it. A failure there is logged. | `ami` |
+| `AlsoUnset(property, ours, via...)` | First removes the top-level `property` from each resource that one being deleted names in one of `via`, where it holds that one's value at `ours`. A failure there is logged and the delete goes on. | `iam-policy` |
 | `AlsoDeleteAllOf(type)` | First deletes, through the driver, every resource of `type` in the region, for a type whose resources do not reference the one being deleted. A failure there is logged and the delete goes on. | `macie-member` |
 | `LiftProtections()` | Has the delete first turn off the protections the driver can lift. | `dynamodb` |
 | `Global()` | Lists the type once, in the global scope, rather than in each region. | `route53-cidr-collection` |

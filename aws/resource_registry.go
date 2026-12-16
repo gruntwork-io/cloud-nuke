@@ -61,14 +61,14 @@ func globalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewCloudfrontDistributions(), "AWS::CloudFront::Distribution", resources.Global(), resources.LiftProtections()),
 		resources.DriverBacked(resources.NewDBGlobalClusters(), "AWS::RDS::GlobalCluster", resources.Global()),
 		// IAM deletion order: Users -> Groups -> Roles -> ServiceLinkedRoles -> InstanceProfiles -> Policies
-		resources.DriverBacked(resources.NewIAMUsers(), "AWS::IAM::User", resources.Global()),
+		resources.DriverBacked(resources.NewIAMUsers(), "AWS::IAM::User", resources.Global(), resources.AlsoDeleteMatching("AWS::IAM::VirtualMFADevice", "Users", "UserName")),
 		resources.DriverBacked(resources.NewIAMGroups(), "AWS::IAM::Group", resources.Global()),
 		resources.DriverBacked(resources.NewIAMRoles(), "AWS::IAM::Role", resources.Global(), resources.SkipUndeletable(), resources.SkipWhenMatches("RoleName", "OrganizationAccountAccessRole|^AWSServiceRoleFor"), resources.SkipWhenMatches("Arn", "aws-reserved"), resources.AlsoDelete("AWS::IAM::InstanceProfile")),
 		resources.DriverBacked(resources.NewIAMServiceLinkedRoles(), "AWS::IAM::ServiceLinkedRole", resources.Global(), resources.SkipUndeletable()),
 		resources.DriverBacked(resources.NewIAMInstanceProfiles(), "AWS::IAM::InstanceProfile", resources.Global()),
-		resources.DriverBacked(resources.NewIAMPolicies(), "AWS::IAM::ManagedPolicy", resources.Global()),
+		resources.DriverBacked(resources.NewIAMPolicies(), "AWS::IAM::ManagedPolicy", resources.Global(), resources.AlsoUnset("PermissionsBoundary", "PolicyArn", "Roles", "Users")),
 		resources.DriverBacked(resources.NewOIDCProviders(), "AWS::IAM::OIDCProvider", resources.Global(), resources.NameFromPropertyWithout("Url", "https://")),
-		resources.DriverBacked(resources.NewRoute53HostedZone(), "AWS::Route53::HostedZone", resources.Global(), resources.SkipUndeletable()),
+		resources.DriverBacked(resources.NewRoute53HostedZone(), "AWS::Route53::HostedZone", resources.Global(), resources.SkipUndeletable(), resources.AlsoDelete("AWS::Route53::TrafficPolicyInstance"), resources.AlsoDeleteMatching("AWS::Route53::RecordSet", "HostedZoneId", "Id", resources.ZoneApexNS)),
 		resources.DriverBacked(resources.NewRoute53CidrCollections(), "AWS::Route53::CidrCollection", resources.Global()),
 		resources.DriverBacked(resources.NewRoute53TrafficPolicies(), "AWS::Route53::TrafficPolicy", resources.Global(), resources.IdentifyByProperty("Id", "Version")),
 		resources.DriverBacked(resources.NewS3MultiRegionAccessPoints(), "AWS::S3::MultiRegionAccessPoint", resources.Global()),
@@ -90,7 +90,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewAccessAnalyzer(), "AWS::AccessAnalyzer::Analyzer", resources.IdentifyByName()),
 		resources.DriverBacked(resources.NewACM(), "AWS::CertificateManager::Certificate", resources.NameFromProperty("DomainName"), resources.SkipWhenSet("InUseBy")),
 		resources.DriverBacked(resources.NewACMPCA(), "AWS::ACMPCA::CertificateAuthority", resources.NoName(), resources.LiftProtections(), resources.TimeFromProperty("LastStateChangeAt")),
-		resources.DriverBacked(resources.NewAMIs(), "AWS::EC2::Image", resources.IdentifyByProperty("ImageId"), resources.SkipWhenMatches("Name", "^AwsBackup")),
+		resources.DriverBacked(resources.NewAMIs(), "AWS::EC2::Image", resources.IdentifyByProperty("ImageId"), resources.SkipWhenMatches("Name", "^AwsBackup"), resources.SkipWhenTagged("aws-managed", "true"), resources.ThenDelete("AWS::EC2::Snapshot", "SnapshotId", "BlockDeviceMappings.Ebs.SnapshotId")),
 		resources.DriverBacked(resources.NewApiGateway(), "AWS::ApiGateway::RestApi", resources.AlsoDelete("AWS::ApiGateway::BasePathMapping")),
 		resources.DriverBacked(resources.NewApiGatewayV2(), "AWS::ApiGatewayV2::Api", resources.AlsoDelete("AWS::ApiGatewayV2::ApiMapping")),
 		resources.DriverBacked(resources.NewASGroups(), "AWS::AutoScaling::AutoScalingGroup"),
@@ -123,7 +123,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewEC2DedicatedHosts(), "AWS::EC2::Host", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "under-assessment", "permanent-failure"), resources.SkipWhenSet("Instances")),
 		resources.DriverBacked(resources.NewEC2KeyPairs(), "AWS::EC2::KeyPair", resources.IdentifyByProperty("KeyPairId")),
 		resources.DriverBacked(resources.NewEC2PlacementGroups(), "AWS::EC2::PlacementGroup", resources.FirstSeenAge()),
-		resources.DriverBacked(resources.NewTransitGateways(), "AWS::EC2::TransitGateway", resources.NameFromTag("Name")),
+		resources.DriverBacked(resources.NewTransitGateways(), "AWS::EC2::TransitGateway", resources.NameFromTag("Name"), resources.AlsoDelete("AWS::EC2::TransitGatewayConnect"), resources.AlsoDelete("AWS::EC2::TransitGatewayPeeringAttachment"), resources.AlsoDelete("AWS::EC2::TransitGatewayAttachment")),
 		resources.DriverBacked(resources.NewTransitGatewaysRouteTables(), "AWS::EC2::TransitGatewayRouteTable", resources.NoName(), resources.SkipUndeletable()),
 		// Note: nuking transitgateway vpc attachement before nuking the vpc since vpc could be associated with it.
 		resources.DriverBacked(resources.NewTransitGatewayPeeringAttachment(), "AWS::EC2::TransitGatewayPeeringAttachment"),
@@ -145,7 +145,7 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewLoadBalancersV2(), "AWS::ElasticLoadBalancingV2::LoadBalancer"),
 		resources.DriverBacked(resources.NewGuardDuty(), "AWS::GuardDuty::Detector", resources.NoName()),
 		resources.DriverBacked(resources.NewKinesisFirehose(), "AWS::KinesisFirehose::DeliveryStream"),
-		resources.DriverBacked(resources.NewKinesisStreams(), "AWS::Kinesis::Stream"),
+		resources.DriverBacked(resources.NewKinesisStreams(), "AWS::Kinesis::Stream", resources.AlsoDelete("AWS::Kinesis::StreamConsumer")),
 		resources.DriverBacked(resources.NewKmsCustomerKeys(), "AWS::KMS::Key", resources.NamesFromReferencing("AWS::KMS::Alias", "TargetKeyId", "alias/", func(c config.Config) bool { return c.KMSCustomerKeys.IncludeUnaliasedKeys }), resources.SkipUndeletable()),
 		resources.DriverBacked(resources.NewLambdaFunctions(), "AWS::Lambda::Function", resources.TimeFromProperty("LastModified")),
 		resources.DriverBacked(resources.NewLambdaLayers(), "AWS::Lambda::LayerVersion", resources.NameFromProperty("LayerName")),
@@ -170,8 +170,8 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewS3AccessPoints(), "AWS::S3::AccessPoint"),
 		resources.DriverBacked(resources.NewS3ObjectLambdaAccessPoints(), "AWS::S3ObjectLambda::AccessPoint"),
 		resources.DriverBacked(resources.NewSageMakerNotebookInstances(), "AWS::SageMaker::NotebookInstance", resources.IdentifyByName()),
-		resources.DriverBacked(resources.NewSageMakerStudio(), "AWS::SageMaker::Domain"),
-		resources.DriverBacked(resources.NewSageMakerEndpoint(), "AWS::SageMaker::Endpoint", resources.IdentifyByName()),
+		resources.DriverBacked(resources.NewSageMakerStudio(), "AWS::SageMaker::Domain", resources.AlsoDeleteAllOf("AWS::SageMaker::MlflowTrackingServer"), resources.AlsoDelete("AWS::SageMaker::App"), resources.AlsoDelete("AWS::SageMaker::Space"), resources.AlsoDelete("AWS::SageMaker::UserProfile"), resources.ThenDelete("AWS::EFS::MountTarget", "FileSystemId", "HomeEfsFileSystemId"), resources.ThenDelete("AWS::EFS::FileSystem", "FileSystemId", "HomeEfsFileSystemId")),
+		resources.DriverBacked(resources.NewSageMakerEndpoint(), "AWS::SageMaker::Endpoint", resources.IdentifyByName(), resources.AlsoDelete("AWS::SageMaker::InferenceComponent")),
 		resources.DriverBacked(resources.NewSageMakerEndpointConfig(), "AWS::SageMaker::EndpointConfig", resources.IdentifyByName()),
 		resources.DriverBacked(resources.NewSecretsManagerSecrets(), "AWS::SecretsManager::Secret", resources.TimeFromProperty("LastAccessedDate")),
 		resources.DriverBacked(resources.NewSSMParameter(), "AWS::SSM::Parameter", resources.TimeFromProperty("LastModifiedDate")),
@@ -181,10 +181,10 @@ func regionalResources() []resources.AwsResource {
 		resources.DriverBacked(resources.NewSesIdentities(), "AWS::SES::EmailIdentity"),
 		resources.DriverBacked(resources.NewSesReceiptRule(), "AWS::SES::ReceiptRuleSet", resources.SkipUndeletable()),
 		resources.DriverBacked(resources.NewSesReceiptFilter(), "AWS::SES::ReceiptFilter"),
-		resources.DriverBacked(resources.NewSnapshots(), "AWS::EC2::Snapshot", resources.NoName(), resources.IdentifyByProperty("SnapshotId"), resources.OnlyWhen("State", "completed", "error"), resources.SkipUndeletable()),
+		resources.DriverBacked(resources.NewSnapshots(), "AWS::EC2::Snapshot", resources.NoName(), resources.IdentifyByProperty("SnapshotId"), resources.OnlyWhen("State", "completed", "error"), resources.SkipUndeletable(), resources.AlsoDeleteMatching("AWS::EC2::Image", "BlockDeviceMappings.Ebs.SnapshotId", "SnapshotId")),
 		resources.DriverBacked(resources.NewSNSTopic(), "AWS::SNS::Topic", resources.FirstSeenAge()),
 		resources.DriverBacked(resources.NewSqsQueue(), "AWS::SQS::Queue", resources.NameFromProperty("QueueUrl")),
-		resources.DriverBacked(resources.NewEC2IPAM(), "AWS::EC2::IPAM", resources.NameFromTag("Name"), resources.FirstSeenAge()),
+		resources.DriverBacked(resources.NewEC2IPAM(), "AWS::EC2::IPAM", resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::IPAMAllocation"), resources.AlsoDelete("AWS::EC2::IPAMPool"), resources.AlsoDelete("AWS::EC2::IPAMScope")),
 		resources.DriverBacked(resources.NewEC2IPAMScope(), "AWS::EC2::IPAMScope", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge()),
 		resources.DriverBacked(resources.NewEC2IPAMResourceDiscovery(), "AWS::EC2::IPAMResourceDiscovery", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge()),
 		resources.DriverBacked(resources.NewEC2IPAMPool(), "AWS::EC2::IPAMPool", resources.NameFromTag("Name"), resources.OnlyWhen("State", "create-complete"), resources.FirstSeenAge()),
@@ -204,17 +204,17 @@ func regionalResources() []resources.AwsResource {
 		// 2. Network Interfaces (ENIs must be deleted before security groups and subnets)
 		resources.DriverBacked(resources.NewNetworkInterface(), "AWS::EC2::NetworkInterface", resources.NameFromTag("Name"), resources.OnlyWhen("InterfaceType", "interface"), resources.FirstSeenAge(), resources.DefaultsByVPCProperty(func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, "VpcId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 3. Security Groups (must be deleted before VPC, after ENIs that reference them)
-		resources.NativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId")),
+		resources.NativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 4. Network ACLs (must be deleted before subnets)
 		resources.DriverBacked(resources.NewNetworkACL(), "AWS::EC2::NetworkAcl", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SubnetNetworkAclAssociation")),
 		// 5. Subnets (after ENIs, security groups, network ACLs)
 		resources.DriverBacked(resources.NewEC2Subnet(), "AWS::EC2::Subnet", resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.DefaultsBy(func(c config.Config) bool { return c.EC2Subnet.DefaultOnly }, "DefaultForAz", true)),
 		// 6. Internet Gateways (detach and delete before VPC)
-		resources.DriverBacked(resources.NewInternetGateway(), "AWS::EC2::InternetGateway", resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.DefaultsBy(func(c config.Config) bool { return c.InternetGateway.DefaultOnly }, "AttachedToDefaultVpc", false)),
+		resources.DriverBacked(resources.NewInternetGateway(), "AWS::EC2::InternetGateway", resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.DefaultsBy(func(c config.Config) bool { return c.InternetGateway.DefaultOnly }, "AttachedToDefaultVpc", false), resources.AlsoDelete("AWS::EC2::VPCGatewayAttachment")),
 		// 7. VPCs (must be deleted last after all VPC-dependent resources)
-		resources.DriverBacked(resources.NewEC2VPC(), "AWS::EC2::VPC", resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.DefaultsBy(func(c config.Config) bool { return c.VPC.DefaultOnly }, "IsDefault", true), resources.AlsoDelete("AWS::EC2::VPCPeeringConnection"), resources.AlsoDelete("AWS::EC2::SubnetRouteTableAssociation"), resources.AlsoDelete("AWS::EC2::RouteTable"), resources.AlsoDelete("AWS::EC2::NetworkInterface"), resources.AlsoDelete("AWS::EC2::SecurityGroup"), resources.AlsoDelete("AWS::EC2::Subnet"), resources.AlsoDelete("AWS::EC2::VPCGatewayAttachment"), resources.AlsoDelete("AWS::EC2::InternetGateway")),
+		resources.DriverBacked(resources.NewEC2VPC(), "AWS::EC2::VPC", resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.DefaultsBy(func(c config.Config) bool { return c.VPC.DefaultOnly }, "IsDefault", true), resources.AlsoDelete("AWS::EC2::VPCPeeringConnection"), resources.AlsoDelete("AWS::EC2::SubnetRouteTableAssociation"), resources.AlsoDelete("AWS::EC2::RouteTable"), resources.AlsoDelete("AWS::EC2::NetworkInterface"), resources.AlsoDelete("AWS::EC2::SecurityGroup"), resources.AlsoDelete("AWS::EC2::Subnet"), resources.AlsoDelete("AWS::EC2::VPCGatewayAttachment"), resources.AlsoDelete("AWS::EC2::InternetGateway"), resources.AlsoDelete("AWS::EC2::VPNGateway")),
 		// 8. DHCP Options (can be deleted after VPC since they're just disassociated)
-		resources.DriverBacked(resources.NewEC2DhcpOptions(), "AWS::EC2::DHCPOptions", resources.SkipWhenNamedBy("AWS::EC2::VPC", "DhcpOptionsId", "IsDefault", "true")),
+		resources.DriverBacked(resources.NewEC2DhcpOptions(), "AWS::EC2::DHCPOptions", resources.SkipWhenNamedBy("AWS::EC2::VPC", "DhcpOptionsId", "IsDefault", "true"), resources.AlsoDelete("AWS::EC2::VPCDHCPOptionsAssociation")),
 	}
 	// Without a driver, cloud-nuke's own code lists CloudWatch dashboards in each region, right after
 	// the alarms, as it always has.
