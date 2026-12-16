@@ -14,6 +14,11 @@ import (
 
 // GetAllResources - Lists all aws resources
 func GetAllResources(c context.Context, query *Query, configObj config.Config, collector *reporting.Collector) (*AwsAccountResources, error) {
+	// The driver's types decide which moved types keep cloud-nuke's own code, so a driver that
+	// cannot describe them fails the run.
+	if _, err := driverTypes(); err != nil {
+		return nil, err
+	}
 	configObj.AddExcludeAfterTime(query.ExcludeAfter)
 	configObj.AddIncludeAfterTime(query.IncludeAfter)
 	configObj.AddIncludeTags(query.IncludeTags)
@@ -28,9 +33,11 @@ func GetAllResources(c context.Context, query *Query, configObj config.Config, c
 	configObj.AddEC2DefaultOnly(query.DefaultOnly)
 
 	c = context.WithValue(c, util.ExcludeFirstSeenTagKey, query.ExcludeFirstSeen)
+	include := func(resourceType string) bool { return IsNukeable(resourceType, query.ResourceTypes) }
+	c = resources.WithSelection(c, include)
 
 	found, err := resource.Scan(c, &provider{regions: query.Regions}, resource.ScanRequest{
-		Include:     func(resourceType string) bool { return IsNukeable(resourceType, query.ResourceTypes) },
+		Include:     include,
 		Config:      configObj,
 		Parallelism: query.Parallelism,
 	}, collector)

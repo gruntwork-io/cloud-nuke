@@ -11,13 +11,14 @@ func getRegisteredResources() []GcpResource {
 	return []GcpResource{
 		// A virtual machine holds the disks and the network interfaces a later
 		// resource type deletes, so it goes first.
-		resources.NewComputeInstances(),
-		resources.NewGCSBuckets(),
-		resources.NewCloudFunctions(),
-		resources.NewArtifactRegistryRepositories(),
-		resources.NewPubSubTopics(),
-		resources.NewCloudSQLInstances(),
-		resources.NewCloudRunServices(),
+		resources.DriverBacked(resources.NewComputeInstances(), "compute.googleapis.com/Instance", resources.WarnProtected("deletionProtection", "compute instances", "Compute Engine")),
+		resources.DriverBacked(resources.NewGCSBuckets(), "storage.googleapis.com/Bucket", resources.IdentifyByName(), resources.LocationFromProperty("location"), resources.IgnoreLabels()),
+		resources.DriverBacked(resources.NewCloudFunctions(), "cloudfunctions.googleapis.com/Function", resources.NameFromRelativeName(), resources.TimeFromProperty("updateTime"), resources.IgnoreLabels()),
+		resources.DriverBacked(resources.NewArtifactRegistryRepositories(), "artifactregistry.googleapis.com/Repository", resources.SkipNamed("gcr.io", "us.gcr.io", "eu.gcr.io", "asia.gcr.io")),
+		resources.DriverBacked(resources.NewPubSubTopics(), "pubsub.googleapis.com/Topic", resources.FirstSeenAge()),
+		resources.DriverBacked(resources.NewCloudSQLInstances(), "sqladmin.googleapis.com/Instance", resources.IdentifyByName(), resources.LocationFromProperty("region"), resources.DeleteDeepestFirst("masterInstanceName"),
+			resources.WarnProtected("settings.deletionProtectionEnabled", "Cloud SQL instances", "Cloud SQL")),
+		resources.DriverBacked(resources.NewCloudRunServices(), "run.googleapis.com/Service"),
 	}
 }
 

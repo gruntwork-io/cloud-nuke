@@ -3,8 +3,10 @@ package gcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/gcp/resources"
 	"github.com/gruntwork-io/cloud-nuke/resource"
@@ -30,6 +32,15 @@ func TestSkipListErrorLeavesOutALocationlessTypeButKeepsOneTheUserNamed(t *testi
 
 	// Anything else is still a failure worth reporting.
 	assert.False(t, p.SkipListError(errors.New("permission denied"), "pubsub-topic", false))
+}
+
+// The cloud driver's throttle pauses the run as a GCP rate limit does; its other errors do not.
+func TestTheDriversThrottleIsAThrottle(t *testing.T) {
+	t.Parallel()
+	p := &provider{projectID: "p"}
+	assert.True(t, p.IsThrottle(fmt.Errorf("listing: %w", &clouddriver.Error{Kind: "throttled", Message: "slow down"})))
+	assert.False(t, p.IsThrottle(&clouddriver.Error{Kind: "dependencyViolation", Message: "in use"}))
+	assert.False(t, p.IsThrottle(errors.New("permission denied")))
 }
 
 // The filter the engineer typed has to reach the resources, and the path it
@@ -74,4 +85,9 @@ func TestTheProviderKeepsADisabledApiFailureWhenTheUserNamedThatType(t *testing.
 
 	assert.True(t, p.SkipListError(disabled, "cloud-function", false))
 	assert.False(t, p.SkipListError(disabled, "gcs-bucket", p.explicitlyRequested("gcs-bucket")))
+
+	// A type listed through the cloud driver says so with its own error, which is read the same way.
+	off := fmt.Errorf("listing: %w", resources.APIDisabledError{DriverType: "storage.googleapis.com/Bucket"})
+	assert.True(t, p.SkipListError(off, "cloud-function", false))
+	assert.False(t, p.SkipListError(off, "gcs-bucket", p.explicitlyRequested("gcs-bucket")))
 }

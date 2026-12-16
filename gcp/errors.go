@@ -3,6 +3,7 @@ package gcp
 import (
 	"errors"
 
+	"github.com/gruntwork-io/cloud-nuke/gcp/resources"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
@@ -19,8 +20,14 @@ import (
 // an ErrorInfo detail, and the REST clients, which is what a GCS bucket listing
 // uses, answer with a googleapi.Error: HTTP 403 whose reason is
 // accessNotConfigured or SERVICE_DISABLED. Reading only the gRPC shape meant a
-// disabled Cloud Storage API was reported as a failure rather than skipped.
+// disabled Cloud Storage API was reported as a failure rather than skipped. A
+// type listed through the cloud driver answers with resources.APIDisabledError.
 func isServiceDisabledError(err error) bool {
+	var off resources.APIDisabledError
+	if errors.As(err, &off) {
+		return true
+	}
+
 	for current := err; current != nil; current = errors.Unwrap(current) {
 		s, ok := status.FromError(current)
 		if !ok || s.Code() == codes.OK {
