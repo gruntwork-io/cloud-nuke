@@ -329,7 +329,7 @@ func DriverBacked(r GcpResource, driverType string, opts ...DriverBackedOption) 
 	var filter GcpConfig
 	// depth is how deep each resource the list found lies along o.parentProp, by its name.
 	var depth map[string]int
-	nuke := known.Nuker(false, driverType)
+	nuke := known.NukerWith(func(string) clouddriver.DeleteOptions { return clouddriver.DeleteOptions{} }, driverType)
 	if o.parentProp != "" {
 		nuke = deepestFirst(nuke, func(ident string) int { return depth[known.Listed(ident).Name] })
 	}
@@ -345,7 +345,7 @@ func DriverBacked(r GcpResource, driverType string, opts ...DriverBackedOption) 
 		}),
 		ConfigGetter: r.GetAndSetResourceConfig,
 		Lister: func(ctx context.Context, d *clouddriver.Client, _ resource.Scope, cfg config.ResourceType) ([]*string, error) {
-			found, scopes, err := d.ListEveryScope(ctx, driverType, "all", o.includeProperties())
+			found, scopes, err := d.List(ctx, driverType, "all", o.includeProperties())
 			if err != nil {
 				return nil, err
 			}

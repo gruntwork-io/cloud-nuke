@@ -29,8 +29,6 @@ import (
 const driverEnv = "CLOUDDRIVER_TEST_DRIVER"
 
 const (
-	// cloudEnv is the cloud the stand-in's configure says it serves.
-	cloudEnv = "CLOUDDRIVER_TEST_CLOUD"
 	// listEnv holds the lines the stand-in writes for a list, one a line, with $ID for the list's
 	// request ID.
 	listEnv = "CLOUDDRIVER_TEST_LIST"
@@ -85,7 +83,7 @@ func serve(mode string) {
 				_, _ = fmt.Fprintln(f, strings.Join(req.Params.Levels, " "))
 				_ = f.Close()
 			}
-			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"cloud": os.Getenv(cloudEnv), "levels": req.Params.Levels}})
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"cloud": "aws", "levels": req.Params.Levels}})
 		case req.Method == "list":
 			for _, line := range strings.Split(os.Getenv(listEnv), "\n") {
 				fmt.Println(strings.ReplaceAll(line, "$ID", strconv.Itoa(req.ID)))
@@ -137,33 +135,15 @@ func openWithin(t *testing.T, ctx context.Context, path, target string) (*Client
 	}
 }
 
-func TestADriverErrorReadsAsTheAWSErrorCloudNukesChecksKnow(t *testing.T) {
-	require.True(t, util.IsWarningError(&Error{Kind: "dependencyViolation", Message: "the group is in use", cloud: "aws"}))
-	require.True(t, util.IsThrottlingError(&Error{Kind: "throttled", Message: "rate exceeded", cloud: "aws"}))
-	// A service control policy's deny warns only under the code cloud-nuke's own code warns for, as a
-	// config recorder's delete does there and an RDS group's does not.
-	scp := "with an explicit deny in a service control policy"
-	require.True(t, util.IsWarningError(&Error{Kind: "accessDenied", CloudCode: "AccessDeniedException", Message: scp, cloud: "aws"}))
-	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", CloudCode: "AccessDenied", Message: scp, cloud: "aws"}))
-	require.Equal(t, "ResourceConflict", (&Error{Kind: "conflict", CloudCode: "ResourceConflict", cloud: "aws"}).ErrorCode(), "the cloud's own code where the kind has none")
-	require.False(t, util.IsWarningError(&Error{Kind: "conflict", CloudCode: "ResourceConflict", cloud: "aws"}))
-	require.False(t, util.IsWarningError(&Error{Kind: "notDeletable", Message: "its termination protection is on", cloud: "aws"}))
-	require.False(t, util.IsWarningError(&Error{Kind: "accessDenied", Message: "not authorized", cloud: "aws"}))
-}
-
-// A Google Cloud resource that something still uses fails its delete, as cloud-nuke's own GCP code
-// reports it, rather than warn as AWS's DependencyViolation does; a throttle still pauses the run.
-func TestADependencyOnGoogleCloudIsAnError(t *testing.T) {
-	for cloud, warns := range map[string]bool{"aws": true, "gcp": false} {
-		t.Setenv(cloudEnv, cloud)
-		c, err := Open(context.Background(), useDriver(t, "answer"), t.Name()+"/"+cloud)
-		require.NoError(t, err)
-		results, err := c.Delete(context.Background(), []Resource{{ID: "driver/net/refused"}}, DeleteOptions{})
-		require.NoError(t, err)
-		require.Len(t, results, 1)
-		require.Equal(t, warns, util.IsWarningError(results[0].Error), cloud)
-	}
-	require.True(t, util.IsThrottlingError(&Error{Kind: "throttled", cloud: "gcp"}))
+// A delete's failed item comes back as the driver sent it, with its kind and the cloud's own code, for
+// the run to read as its cloud's error.
+func TestADeleteReturnsTheDriversError(t *testing.T) {
+	c, err := Open(context.Background(), useDriver(t, "answer"), t.Name())
+	require.NoError(t, err)
+	results, err := c.Delete(context.Background(), []Resource{{ID: "driver/net/refused"}}, DeleteOptions{})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Equal(t, &Error{Kind: "dependencyViolation", Message: "in use", CloudCode: "resourceInUseByAnotherResource"}, results[0].Error)
 }
 
 // A nil *Error, which a driver that breaks the protocol can leave where an error belongs, reads as an
@@ -190,33 +170,24 @@ func useList(t *testing.T, lines ...string) *Client {
 
 const item = `{"jsonrpc":"2.0","method":"list.item","params":{"requestId":$ID,"resource":{"id":"driver/vpc-1","nativeId":"vpc-1","type":"AWS::EC2::VPC","scope":"us-east-1","deletable":true}}}`
 
-// lists are the client's two ways to list, which make the same checks of what the driver sends.
-var lists = map[string]func(*Client, context.Context, string, any, bool) ([]Resource, []Scope, error){
-	"List":           (*Client).List,
-	"ListEveryScope": (*Client).ListEveryScope,
-}
-
 // A scope the driver did not read always comes with an error, even one the driver sent without the
 // error the protocol asks for, so a caller that reports it does not crash.
 func TestAnUnreadScopeAlwaysHasAnError(t *testing.T) {
-	for name, list := range lists {
-		t.Run(name, func(t *testing.T) {
-			c := useList(t, `{"jsonrpc":"2.0","id":$ID,"result":{"count":0,"scopes":[{"scope":"us-east-1","status":"unknown"},{"scope":"us-west-2","status":"someday"},{"scope":"eu-west-1","status":"ok"}]}}`)
-			_, scopes, err := list(c, context.Background(), "AWS::EC2::VPC", []string{"us-east-1", "us-west-2", "eu-west-1"}, false)
-			require.NoError(t, err)
-			var unread []Scope
-			for _, sc := range scopes {
-				if sc.Unread() {
-					unread = append(unread, sc)
-				}
-			}
-			require.Len(t, unread, 2)
-			require.NotNil(t, unread[0].Error)
-			require.Contains(t, unread[0].Error.Error(), "unknown")
-			require.NotNil(t, unread[1].Error)
-			require.Contains(t, fmt.Errorf("listing: %w", unread[1].Error).Error(), "someday")
-		})
+	c := useList(t, `{"jsonrpc":"2.0","id":$ID,"result":{"count":0,"scopes":[{"scope":"us-east-1","status":"unknown"},{"scope":"us-west-2","status":"someday"},{"scope":"eu-west-1","status":"ok"},{"scope":"ap-east-2","status":"disabled","reason":"notOffered"}]}}`)
+	_, scopes, err := c.List(context.Background(), "AWS::EC2::VPC", []string{"us-east-1", "us-west-2", "eu-west-1", "ap-east-2"}, false)
+	require.NoError(t, err)
+	require.Len(t, scopes, 4, "every scope, the ones read and the disabled one among them")
+	var unread []Scope
+	for _, sc := range scopes {
+		if sc.Unread() {
+			unread = append(unread, sc)
+		}
 	}
+	require.Len(t, unread, 2)
+	require.NotNil(t, unread[0].Error)
+	require.Contains(t, unread[0].Error.Error(), "unknown")
+	require.NotNil(t, unread[1].Error)
+	require.Contains(t, fmt.Errorf("listing: %w", unread[1].Error).Error(), "someday")
 }
 
 // A list fails whole when a resource it sent cannot be read, or when fewer or more arrived than the
@@ -228,52 +199,28 @@ func TestAListThatLostAResourceFails(t *testing.T) {
 		"not json":    {`{"jsonrpc":"2.0","method":"list.item",`, `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`},
 		"no count":    {item, `{"jsonrpc":"2.0","id":$ID,"result":{"scopes":[{"scope":"us-east-1","status":"ok"}]}}`},
 	} {
-		for method, list := range lists {
-			t.Run(name+"/"+method, func(t *testing.T) {
-				c := useList(t, lines...)
-				_, _, err := list(c, context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
-				require.Error(t, err)
-				if name == "undecodable" {
-					require.ErrorContains(t, err, "cannot be read", "says why rather than only that a resource is missing")
-				}
-			})
-		}
+		t.Run(name, func(t *testing.T) {
+			c := useList(t, lines...)
+			_, _, err := c.List(context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
+			require.Error(t, err)
+			if name == "undecodable" {
+				require.ErrorContains(t, err, "cannot be read", "says why rather than only that a resource is missing")
+			}
+		})
 	}
 }
 
 // A caller reads a listed resource's type from the client, never from its ID.
 func TestTheClientKnowsTheTypeOfWhatItListed(t *testing.T) {
-	for name, list := range lists {
-		t.Run(name, func(t *testing.T) {
-			c := useList(t, item, `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`)
-			found, _, err := list(c, context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
-			require.NoError(t, err)
-			require.Len(t, found, 1)
-			typ, ok := c.TypeOf("driver/vpc-1")
-			require.True(t, ok)
-			require.Equal(t, "AWS::EC2::VPC", typ)
-			_, ok = c.TypeOf("driver/never-listed")
-			require.False(t, ok)
-		})
-	}
-}
-
-// What a list says could not be read reads as an error of the driver's cloud, as cloud-nuke's error
-// checks read it.
-func TestAListsErrorsAreTheDriversCloudsErrors(t *testing.T) {
-	t.Setenv(cloudEnv, "aws")
-	unreadable := strings.Replace(item, `"deletable":true`, `"readError":{"kind":"dependencyViolation","message":"in use"}`, 1)
-	for name, list := range lists {
-		t.Run(name, func(t *testing.T) {
-			c := useList(t, unreadable, `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"unknown","error":{"kind":"throttled","message":"slow down"}}]}}`)
-			found, scopes, err := list(c, context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
-			require.NoError(t, err)
-			require.Len(t, found, 1)
-			require.Equal(t, "DependencyViolation", found[0].ReadError.ErrorCode())
-			require.Len(t, scopes, 1)
-			require.True(t, util.IsThrottlingError(scopes[0].Error))
-		})
-	}
+	c := useList(t, item, `{"jsonrpc":"2.0","id":$ID,"result":{"count":1,"scopes":[{"scope":"us-east-1","status":"ok"}]}}`)
+	found, _, err := c.List(context.Background(), "AWS::EC2::VPC", []string{"us-east-1"}, false)
+	require.NoError(t, err)
+	require.Len(t, found, 1)
+	typ, ok := c.TypeOf("driver/vpc-1")
+	require.True(t, ok)
+	require.Equal(t, "AWS::EC2::VPC", typ)
+	_, ok = c.TypeOf("driver/never-listed")
+	require.False(t, ok)
 }
 
 // Open asks for read and the levels the run allows, and no more, so a run that only reads cannot
@@ -471,7 +418,7 @@ func TestNukeFailsAnIdentifierTheListDidNotRecord(t *testing.T) {
 	ids.Put("a", Resource{ID: "driver/a", Type: "T"})
 	ids.Put("b", Resource{ID: "driver/b", Type: "T"})
 	idents := []string{"a", "unlisted", "b"}
-	got := ids.Nuker(false)(context.Background(), c, resource.Scope{}, "t", []*string{&idents[0], &idents[1], &idents[2]})
+	got := ids.NukerWith(func(string) DeleteOptions { return DeleteOptions{} })(context.Background(), c, resource.Scope{}, "t", []*string{&idents[0], &idents[1], &idents[2]})
 	require.Len(t, got, 3)
 	for i, r := range got {
 		require.Equal(t, idents[i], r.Identifier)

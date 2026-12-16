@@ -5,10 +5,10 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/gcp/resources"
 	"github.com/gruntwork-io/cloud-nuke/logging"
 	"github.com/gruntwork-io/cloud-nuke/resource"
-	"github.com/gruntwork-io/cloud-nuke/util"
 )
 
 // provider adapts GCP to the provider-neutral engine in the resource package.
@@ -78,7 +78,8 @@ func (p *provider) SkipListError(err error, resourceType string, explicitlyReque
 // IsThrottle reports whether the error is a GCP quota or rate limit, as a GCP client or the cloud
 // driver reports one.
 func (p *provider) IsThrottle(err error) bool {
-	return isQuotaExhaustedError(err) || util.IsThrottlingError(err)
+	var driverErr *clouddriver.Error
+	return isQuotaExhaustedError(err) || errors.As(err, &driverErr) && driverErr != nil && driverErr.Kind == "throttled"
 }
 
 // explicitlyRequested reports whether the user named this resource type.

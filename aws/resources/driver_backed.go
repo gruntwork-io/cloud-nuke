@@ -39,13 +39,16 @@ type driverOptions struct {
 	nameOrTag bool
 	noName    bool
 	nameProp  string
-	nameTrim  string
+	// nameTrim are the prefixes a name read at nameProp loses.
+	nameTrim  []string
 	firstSeen bool
 	// firstSeenOnly ages by the first-seen tag even a resource the driver dates.
 	firstSeenOnly bool
-	// laterSight leaves out a resource the run stamps first, as cloud-nuke's own ECS code does.
-	laterSight bool
-	timeProp   string
+	// firstSeenFromNextRun leaves out a resource the run stamps first, as cloud-nuke's own ECS code
+	// does; firstSeenFromNextRunWhenTimed does so only when the config sets a time filter.
+	firstSeenFromNextRun          bool
+	firstSeenFromNextRunWhenTimed bool
+	timeProp                      string
 	// alsoList are more driver types whose resources the type lists, reports and deletes as its own.
 	alsoList []string
 	// defaultOnly reads a run's default_only for an EC2 type; defaultProp names the resource's own
@@ -57,10 +60,10 @@ type driverOptions struct {
 	byVPC        bool
 	vpcProp      string
 	// usedBy are the driver types whose resources, by referencing one, keep it from being listed.
-	usedBy     []string
-	global     bool
-	skipLocked bool
-	lift       bool
+	usedBy          []string
+	global          bool
+	skipUndeletable bool
+	lift            bool
 	// also are the driver types whose resources that reference one being deleted go first.
 	also []string
 	// alsoVia names, for a type o.also lists, the properties by which one of its resources must name
@@ -71,6 +74,9 @@ type driverOptions struct {
 	// deepest names, for a type o.also lists, the number property by which its resources go, the
 	// highest first.
 	deepest map[string]string
+	// oneAtATime holds the types o.also lists whose resources go one at a time for each resource being
+	// deleted.
+	oneAtATime map[string]bool
 	// before are the resources of other types that hold a value one being deleted holds, which go
 	// first; after those that hold a value a deleted one held, which go once it is gone.
 	before, after []match
@@ -85,8 +91,6 @@ type driverOptions struct {
 	keep []func(clouddriver.Resource) bool
 	// namesFrom, when set, names a resource by the resources of another type that name it.
 	namesFrom *namesFrom
-	// laterSightTimed leaves out a resource the run stamps first when the config sets a time filter.
-	laterSightTimed bool
 	// noCreated dates a resource by timeProp alone, never by the creation time the driver reports.
 	noCreated bool
 	// refuse holds the rules by which a delete fails a resource without sending it to the driver.
@@ -120,16 +124,17 @@ func DefaultsBy(flag func(config.Config) bool, path string, skipNormally bool) D
 }
 
 // DefaultsByVPC has a run whose config sets default_only for the type keep only resources that name
-// a default VPC, as cloud-nuke's own code keeps only NAT gateways in one.
-func DefaultsByVPC(flag func(config.Config) bool) DriverBackedOption {
-	return func(o *driverOptions) { o.defaultOnly, o.byVPC = flag, true }
-}
-
-// DefaultsByVPCProperty is DefaultsByVPC for a type that names its VPC in the property at path, which
-// the driver does not count as a reference, as cloud-nuke's own code keeps only network interfaces
-// whose VpcId is a default VPC's.
-func DefaultsByVPCProperty(flag func(config.Config) bool, path string) DriverBackedOption {
-	return func(o *driverOptions) { o.defaultOnly, o.byVPC, o.vpcProp = flag, true, path }
+// a default VPC, as cloud-nuke's own code keeps only NAT gateways in one. A resource names its VPC by
+// a reference, or, given path, by its property at path, for a type whose VPC the driver does not
+// count as a reference, as cloud-nuke's own code keeps only network interfaces whose VpcId is a
+// default VPC's.
+func DefaultsByVPC(flag func(config.Config) bool, path ...string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.defaultOnly, o.byVPC = flag, true
+		if len(path) > 0 {
+			o.vpcProp = path[0]
+		}
+	}
 }
 
 // inDefaultVPC says whether one names a VPC of defaults: by its property at o.vpcProp, when set,
@@ -187,14 +192,24 @@ func JoinedIdentity(sep string, paths ...string) DriverBackedOption {
 // holds, which the group's delete takes.
 func SkipTypeWhenSet(driverType, path string) DriverBackedOption {
 	return func(o *driverOptions) {
-		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
-			if r.Type != driverType {
-				return true
-			}
-			v := r.Property(path)
-			return v == nil || v == ""
-		})
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool { return r.Type != driverType || !isSet(r.Property(path)) })
 	}
+}
+
+// isSet says whether v, a property's value, holds anything: it is neither missing nor an empty
+// string, list or object.
+func isSet(v any) bool {
+	switch v := v.(type) {
+	case nil:
+		return false
+	case string:
+		return v != ""
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	}
+	return true
 }
 
 type namedBy struct{ driverType, path, condPath, condValue string }
@@ -228,19 +243,7 @@ func SkipWhenMatches(path, pattern string) DriverBackedOption {
 // leaves out an ACM certificate something still uses.
 func SkipWhenSet(path string) DriverBackedOption {
 	return func(o *driverOptions) {
-		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
-			switch v := r.Property(path).(type) {
-			case nil:
-				return true
-			case string:
-				return v == ""
-			case []any:
-				return len(v) == 0
-			case map[string]any:
-				return len(v) == 0
-			}
-			return false
-		})
+		o.keep = append(o.keep, func(r clouddriver.Resource) bool { return !isSet(r.Property(path)) })
 	}
 }
 
@@ -265,20 +268,15 @@ func FirstSeenAgeOnly() DriverBackedOption {
 // FirstSeenAgeFromNextRun ages a resource as FirstSeenAge does, but leaves out of the run one it
 // first sees there, whatever the filters, as cloud-nuke's own code leaves out a new ECS cluster.
 func FirstSeenAgeFromNextRun() DriverBackedOption {
-	return func(o *driverOptions) { o.firstSeen, o.laterSight = true, true }
+	return func(o *driverOptions) { o.firstSeen, o.firstSeenFromNextRun = true, true }
 }
 
 // NameFromProperty has the config's names_regex match a property of the resource, a dotted path in
 // the cloud's own description of it, as cloud-nuke's own code matches an ACM certificate's
-// DomainName.
-func NameFromProperty(path string) DriverBackedOption {
-	return func(o *driverOptions) { o.nameProp = path }
-}
-
-// NameFromPropertyWithout names a resource as NameFromProperty does, less prefix, as cloud-nuke's own
-// code matches an OIDC provider's URL with no https:// where the driver reports one.
-func NameFromPropertyWithout(path, prefix string) DriverBackedOption {
-	return func(o *driverOptions) { o.nameProp, o.nameTrim = path, prefix }
+// DomainName, less the first of prefixes it starts with, as cloud-nuke's own code matches an OIDC
+// provider's URL with no https:// where the driver reports one.
+func NameFromProperty(path string, prefixes ...string) DriverBackedOption {
+	return func(o *driverOptions) { o.nameProp, o.nameTrim = path, prefixes }
 }
 
 // OnlyWhen lists a resource only when the property at path holds one of values, as cloud-nuke's own
@@ -365,9 +363,9 @@ func anyOf(rules []func(dependent, deleted clouddriver.Resource) bool) func(depe
 	}
 }
 
-// ZoneApexNS says whether record is the NS or the SOA record at the apex of zone, which Route 53 made
-// with the zone and deletes only with it, so cloud-nuke's own code leaves both.
-func ZoneApexNS(record, zone clouddriver.Resource) bool {
+// ZoneApexRecord says whether record is the NS or the SOA record at the apex of zone, which Route 53
+// made with the zone and deletes only with it, so cloud-nuke's own code leaves both.
+func ZoneApexRecord(record, zone clouddriver.Resource) bool {
 	name := func(r clouddriver.Resource) string {
 		s, _ := r.Property("Name").(string)
 		return strings.TrimSuffix(s, ".")
@@ -403,6 +401,39 @@ func DeepestFirst(driverType, path string) DriverBackedOption {
 		}
 		o.deepest[driverType] = path
 	}
+}
+
+// OneAtATime has AlsoDelete delete the resources of driverType one at a time for each resource being
+// deleted, each call holding at most one that goes with a given one, as EKS deletes a cluster's
+// Fargate profiles one at a time.
+func OneAtATime(driverType string) DriverBackedOption {
+	return func(o *driverOptions) {
+		if o.oneAtATime == nil {
+			o.oneAtATime = map[string]bool{}
+		}
+		o.oneAtATime[driverType] = true
+	}
+}
+
+// onePerTarget splits round into calls that each hold at most one resource that goes with a given
+// resource being deleted, as goesWith names them, keeping round's order.
+func onePerTarget(round []clouddriver.Resource, goesWith map[string][]string) [][]clouddriver.Resource {
+	var calls [][]clouddriver.Resource
+	var taken []map[string]bool
+	for _, r := range round {
+		i := slices.IndexFunc(taken, func(in map[string]bool) bool {
+			return !slices.ContainsFunc(goesWith[r.ID], func(t string) bool { return in[t] })
+		})
+		if i < 0 {
+			calls, taken = append(calls, nil), append(taken, map[string]bool{})
+			i = len(calls) - 1
+		}
+		calls[i] = append(calls[i], r)
+		for _, t := range goesWith[r.ID] {
+			taken[i][t] = true
+		}
+	}
+	return calls
 }
 
 // byDepth splits found by the number at path, the highest first, or leaves it whole when path is
@@ -447,8 +478,8 @@ func (o driverOptions) parents(ctx context.Context, d *clouddriver.Client, regio
 	if o.tagsFrom == nil {
 		return nil, nil
 	}
-	found, unread, err := d.List(ctx, o.tagsFrom.parentType, []string{region}, false)
-	if err = listErr(unread, err); err != nil {
+	found, err := listIn(ctx, d, o.tagsFrom.parentType, region, false)
+	if err != nil {
 		return nil, fmt.Errorf("the cloud driver could not read %s in %s to take their tags: %w", o.tagsFrom.parentType, region, err)
 	}
 	out := map[string]clouddriver.Resource{}
@@ -478,34 +509,45 @@ func (o driverOptions) parentOf(one clouddriver.Resource, parents map[string]clo
 	return clouddriver.Resource{}, false
 }
 
-// SkipWhenTagKey leaves out a resource that carries the tag key, whatever its value, as cloud-nuke's
-// own code leaves out an EBS snapshot AWS Backup made, which carries aws:backup:source-resource.
-func SkipWhenTagKey(key string) DriverBackedOption {
-	return func(o *driverOptions) {
-		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
-			_, ok := r.Tags[key]
-			return !ok
-		})
-	}
-}
-
 // cascadeKept is what SkipWhenCascadeKept judges a resource by: the resource of driverType named
-// prefix and the resource's property at path, by the name and tag rules of the section that section
-// picks from the run's config.
+// prefix and the resource's property at path, which the run deletes only when it selects
+// resourceType and that resource passes the rules of the config section section picks, dated by its
+// property at timePath when it has one there.
 type cascadeKept struct {
-	driverType, prefix, path string
-	section                  func(config.Config) config.ResourceType
+	driverType, prefix, path, resourceType, timePath string
+	section                                          func(config.Config) config.ResourceType
 }
 
 // SkipWhenCascadeKept leaves out a resource whose delete AWS cascades to the resource of driverType
-// named prefix and the resource's property at path, when the run keeps that one: when it carries the
-// cloud-nuke-excluded tag, or the name and tag rules of the config section that section picks leave
-// it out. AWS deletes a key pair's private key, which it keeps in the Systems Manager parameter
-// /ec2/keypair/<KeyPairId>, with the key pair, where cloud-nuke's own code leaves the parameter. The
-// rule runs last, on what every other rule keeps, and a resource whose cascade the driver could not
-// read or list is left out with a warning.
-func SkipWhenCascadeKept(driverType, prefix, path string, section func(config.Config) config.ResourceType) DriverBackedOption {
-	return func(o *driverOptions) { o.cascade = &cascadeKept{driverType, prefix, path, section} }
+// named prefix and the resource's property at path, unless the run deletes that one too: the run
+// selects cascade's type, which --resource-type and --exclude-resource-type may leave out, and that
+// one passes every rule of cascade's config section, its name, time and tags, dated by its property
+// at timePath, else by its creation time, as cascade's type dates it. AWS deletes a key pair's private
+// key, which it keeps in the Systems Manager parameter /ec2/keypair/<KeyPairId>, with the key pair,
+// where cloud-nuke's own code leaves the parameter. The rule runs last, on what every other rule
+// keeps, and a resource whose cascade the driver could not read or list is left out with a warning.
+func SkipWhenCascadeKept(driverType, prefix, path string, cascade AwsResource, timePath string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.cascade = &cascadeKept{driverType, prefix, path, cascade.ResourceName(), timePath, cascade.GetAndSetResourceConfig}
+	}
+}
+
+// selectionKey is the context key under which a run keeps which of cloud-nuke's resource types it
+// deletes.
+type selectionKey struct{}
+
+// WithSelection returns ctx for a run that deletes the resource types selects reports, as
+// --resource-type and --exclude-resource-type pick them, so a type can tell whether the run deletes
+// another.
+func WithSelection(ctx context.Context, selects func(resourceType string) bool) context.Context {
+	return context.WithValue(ctx, selectionKey{}, selects)
+}
+
+// selected reports whether the run ctx belongs to deletes resourceType. A run that does not say
+// deletes none, so a rule that needs another type deleted keeps what it guards.
+func selected(ctx context.Context, resourceType string) bool {
+	selects, ok := ctx.Value(selectionKey{}).(func(string) bool)
+	return ok && selects(resourceType)
 }
 
 // cascaded indexes the resources of o.cascade's type in region by name and identifier, or is nil
@@ -514,8 +556,8 @@ func (o driverOptions) cascaded(ctx context.Context, d *clouddriver.Client, regi
 	if o.cascade == nil {
 		return nil, nil
 	}
-	found, unread, err := d.List(ctx, o.cascade.driverType, []string{region}, false)
-	if err = listErr(unread, err); err != nil {
+	found, err := listIn(ctx, d, o.cascade.driverType, region, o.cascade.timePath != "")
+	if err != nil {
 		return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what deletes take with them: %w", o.cascade.driverType, region, err)
 	}
 	out := map[string]clouddriver.Resource{}
@@ -529,8 +571,8 @@ func (o driverOptions) cascaded(ctx context.Context, d *clouddriver.Client, regi
 	return out, nil
 }
 
-// listed is a resource a list keeps, and the identifier the run reports it by.
-type listed struct {
+// keptResource is a resource a list keeps, and the identifier the run reports it by.
+type keptResource struct {
 	one   clouddriver.Resource
 	ident string
 }
@@ -552,12 +594,13 @@ func lazily[T any](get func() (T, error)) func() (T, error) {
 }
 
 // withoutKeptCascades is kept, which every other rule keeps, less each resource whose delete takes one
-// of o.cascade's type that the run keeps by section's rules. It lists that type in region last, and
-// only when kept holds a resource, so a run that keeps none reads nothing more. When the driver cannot
-// list it, a resource whose delete may take one is left out with a warning, and the others stay.
-func (o driverOptions) withoutKeptCascades(ctx context.Context, d *clouddriver.Client, region string, kept []listed, section config.ResourceType) []listed {
+// of o.cascade's type that the run keeps: when the run does not select that type, as deletes says,
+// or section's rules leave the one out. It lists that type in region last, and only when kept holds a
+// resource, so a run that keeps none reads nothing more. When the driver cannot list it, a resource
+// whose delete may take one is left out with a warning, and the others stay.
+func (o driverOptions) withoutKeptCascades(ctx context.Context, d *clouddriver.Client, region string, kept []keptResource, section config.ResourceType, deletes bool) []keptResource {
 	cascaded, err := o.cascaded(ctx, d, region)
-	return slices.DeleteFunc(kept, func(k listed) bool {
+	return slices.DeleteFunc(kept, func(k keptResource) bool {
 		if err != nil {
 			if !slices.ContainsFunc(propertyValues(k.one, o.cascade.path), func(v string) bool { return v != "" }) {
 				return false
@@ -565,7 +608,7 @@ func (o driverOptions) withoutKeptCascades(ctx context.Context, d *clouddriver.C
 			logging.Warnf("Skipping %s: %v", k.ident, err)
 			return true
 		}
-		why, unread := o.keptCascade(k.one, cascaded, section)
+		why, unread := o.keptCascade(k.one, cascaded, section, deletes)
 		switch {
 		case unread:
 			logging.Warnf("Skipping %s: %s", k.ident, why)
@@ -577,9 +620,9 @@ func (o driverOptions) withoutKeptCascades(ctx context.Context, d *clouddriver.C
 }
 
 // keptCascade says why one is left out when its delete takes a resource of cascaded that the run
-// keeps by section's rules, or that the driver could not read, which unread then reports; why is ""
-// when there is none.
-func (o driverOptions) keptCascade(one clouddriver.Resource, cascaded map[string]clouddriver.Resource, section config.ResourceType) (why string, unread bool) {
+// keeps, since it does not delete that type, as deletes says, or section's rules leave the resource
+// out, or that the driver could not read, which unread then reports; why is "" when there is none.
+func (o driverOptions) keptCascade(one clouddriver.Resource, cascaded map[string]clouddriver.Resource, section config.ResourceType, deletes bool) (why string, unread bool) {
 	for _, v := range propertyValues(one, o.cascade.path) {
 		dep, ok := cascaded[o.cascade.prefix+v]
 		if !ok || v == "" {
@@ -589,24 +632,33 @@ func (o driverOptions) keptCascade(one clouddriver.Resource, cascaded map[string
 		if dep.ReadError != nil {
 			return fmt.Sprintf("its delete takes %s, which the cloud driver could not read: %v", name, dep.ReadError), true
 		}
+		if !deletes {
+			return fmt.Sprintf("its delete takes %s, and the run does not delete %s", name, o.cascade.resourceType), false
+		}
 		tags := dep.Tags
 		if tags == nil {
 			tags = map[string]string{}
 		}
-		if !passesNameAndTagRules(section, aws.String(name), tags) {
+		at := dep.CreatedAt
+		if t := propertyTime(dep, o.cascade.timePath); o.cascade.timePath != "" && t != nil {
+			at = t
+		}
+		if !section.ShouldInclude(config.ResourceValue{Name: aws.String(name), Time: at, Tags: tags}) {
 			return fmt.Sprintf("its delete takes %s, which the run keeps", name), false
 		}
 	}
 	return "", false
 }
 
-// SkipWhenTagged leaves out a resource whose tag key has value, as cloud-nuke's own code leaves out
-// an AMI AWS manages.
-func SkipWhenTagged(key, value string) DriverBackedOption {
+// SkipWhenTagged leaves out a resource whose tag key holds one of values, as cloud-nuke's own code
+// leaves out an AMI AWS manages, or, given no values, that carries the tag key whatever its value, as
+// cloud-nuke's own code leaves out an EBS snapshot AWS Backup made, which carries
+// aws:backup:source-resource.
+func SkipWhenTagged(key string, values ...string) DriverBackedOption {
 	return func(o *driverOptions) {
 		o.keep = append(o.keep, func(r clouddriver.Resource) bool {
 			v, ok := r.Tags[key]
-			return !ok || v != value
+			return !ok || len(values) > 0 && !slices.Contains(values, v)
 		})
 	}
 }
@@ -635,13 +687,14 @@ func NameFromTag(key string) DriverBackedOption {
 // code leaves out a default parameter group, or where its own delete only warns, as for a config
 // recorder only Control Tower may delete. Without it, such a resource is listed, and its delete
 // fails, as a termination-protected stack's does through cloud-nuke's own code.
-func SkipUndeletable() DriverBackedOption { return func(o *driverOptions) { o.skipLocked = true } }
+func SkipUndeletable() DriverBackedOption { return func(o *driverOptions) { o.skipUndeletable = true } }
 
 // NamesFromReferencing has the config's names_regex match the names of the resources of driverType
-// in the same region that name a resource by property, each with and without prefix, as cloud-nuke's
-// own code matches a KMS key by its aliases: every name must pass the exclude rules, and one the
-// include rules. A resource no such resource names is left out, unless unnamed finds its flag set in
-// the run's config, as include_unaliased_keys is for a key; the name rules then pass it.
+// in the same region whose property holds a resource's cloud identifier, or an ARN that ends in it,
+// each with and without prefix, as cloud-nuke's own code matches a KMS key, a multi-Region replica
+// among them, by the aliases whose TargetKeyId names it: every name must pass the exclude rules, and
+// one the include rules. A resource no such resource names is left out, unless unnamed finds its
+// flag set in the run's config, as include_unaliased_keys is for a key; the name rules then pass it.
 func NamesFromReferencing(driverType, property, prefix string, unnamed func(config.Config) bool) DriverBackedOption {
 	return func(o *driverOptions) { o.namesFrom = &namesFrom{driverType, property, prefix, unnamed} }
 }
@@ -666,17 +719,17 @@ func passesNames(cfg config.ResourceType, names []string, prefix string) bool {
 	})
 }
 
-// referrerNames holds, by driver ID, the names of the resources of o.namesFrom's type in region that
-// name each resource by its property, or nil when o takes no names from another type.
+// referrerNames holds, by cloud identifier, the names of the resources of o.namesFrom's type in region
+// whose property names each resource, or nil when o takes no names from another type. The value read
+// there may be an ARN, which names the resource by the identifier its last part holds. Matching the
+// value, rather than a reference, names a KMS replica key, which an alias's reference counts as a key
+// of another type.
 func (o driverOptions) referrerNames(ctx context.Context, d *clouddriver.Client, region string) (map[string][]string, error) {
 	n := o.namesFrom
 	if n == nil {
 		return nil, nil
 	}
-	found, unread, err := d.List(ctx, n.driverType, []string{region}, false)
-	if err == nil && len(unread) > 0 {
-		err = unread[0].Error
-	}
+	found, err := listIn(ctx, d, n.driverType, region, true)
 	if err != nil {
 		return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it names: %w", n.driverType, region, err)
 	}
@@ -686,9 +739,12 @@ func (o driverOptions) referrerNames(ctx context.Context, d *clouddriver.Client,
 		if r.ReadError != nil {
 			return nil, fmt.Errorf("the cloud driver could not read %s %s to see what it names: %w", n.driverType, r.NativeID, r.ReadError)
 		}
-		for _, ref := range r.References {
-			if ref.Property == n.property {
-				out[ref.ID] = append(out[ref.ID], cmp.Or(r.Name, r.NativeID))
+		for _, v := range propertyValues(r, n.property) {
+			if strings.HasPrefix(v, "arn:") {
+				v = v[strings.LastIndex(v, "/")+1:]
+			}
+			if v != "" {
+				out[v] = append(out[v], cmp.Or(r.Name, r.NativeID))
 			}
 		}
 	}
@@ -741,17 +797,14 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			res.InitializationError = err
 		}),
 		ConfigGetter: configGetter,
-		Lister: func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
+		Lister: awsLister(func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
 			// A new listing starts afresh what the deletes that follow list.
 			st.lists.reset()
 			var found []clouddriver.Resource
 			for _, typ := range append([]string{driverType}, o.alsoList...) {
-				more, unread, err := d.List(ctx, typ, []string{scope.Region}, o.includeProperties())
+				more, err := listIn(ctx, d, typ, scope.Region, o.includeProperties())
 				if err != nil {
-					return nil, err
-				}
-				if len(unread) > 0 {
-					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", typ, scope.Region, listErr(unread, nil))
+					return nil, fmt.Errorf("the cloud driver could not read %s in %s: %w", typ, scope.Region, err)
 				}
 				found = append(found, more...)
 			}
@@ -762,7 +815,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			used := lazily(func() (map[string]bool, error) { return o.referenced(ctx, d, scope.Region) })
 			defaultVPCs := lazily(func() (map[string]bool, error) { return defaultVPCsIn(ctx, d, scope.Region) })
 			names := lazily(func() (map[string][]string, error) { return o.referrerNames(ctx, d, scope.Region) })
-			var kept []listed
+			var kept []keptResource
 			for _, one := range found {
 				ident := one.NativeID
 				// No filter can judge a resource whose name and tags are unknown, and the driver
@@ -771,7 +824,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					logging.Warnf("Skipping %s: the cloud driver could not read it: %v", ident, one.ReadError)
 					continue
 				}
-				if !one.Deletable && o.skipLocked && (!o.lift || !one.Liftable) {
+				if !one.Deletable && o.skipUndeletable && (!o.lift || !one.Liftable) {
 					logging.Debugf("Skipping %s: %s", ident, one.NotDeletableReason)
 					continue
 				}
@@ -845,7 +898,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					if err != nil {
 						return nil, err
 					}
-					own := names[one.ID]
+					own := names[one.NativeID]
 					if len(own) == 0 && !unnamed {
 						logging.Debugf("Skipping %s: no %s names it", ident, o.namesFrom.driverType)
 						continue
@@ -888,7 +941,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 						logging.Warnf("Skipping %s: %v", ident, err)
 						continue
 					}
-					if stamped && (o.laterSight || o.laterSightTimed && cfg.HasTimeFilter()) {
+					if stamped && (o.firstSeenFromNextRun || o.firstSeenFromNextRunWhenTimed && cfg.HasTimeFilter()) {
 						logging.Debugf("Skipping %s: first seen this run", ident)
 						continue
 					}
@@ -896,10 +949,10 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				if !rules.ShouldInclude(config.ResourceValue{Name: aws.String(o.name(one)), Time: at, Tags: one.Tags}) {
 					continue
 				}
-				kept = append(kept, listed{one, ident})
+				kept = append(kept, keptResource{one, ident})
 			}
 			if o.cascade != nil && len(kept) > 0 {
-				kept = o.withoutKeptCascades(ctx, d, scope.Region, kept, cascadeSection)
+				kept = o.withoutKeptCascades(ctx, d, scope.Region, kept, cascadeSection, selected(ctx, o.cascade.resourceType))
 			}
 			var keep []*string
 			for _, k := range kept {
@@ -907,10 +960,62 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 				keep = append(keep, aws.String(k.ident))
 			}
 			return keep, nil
-		},
+		}),
 		Nuker: o.refusing(st, o.nuker(st, driverType)),
 	}}}
 }
+
+// awsLister is list, with an error that reads as an AWS error, as awsError says.
+func awsLister(list func(context.Context, *clouddriver.Client, resource.Scope, config.ResourceType) ([]*string, error)) func(context.Context, *clouddriver.Client, resource.Scope, config.ResourceType) ([]*string, error) {
+	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, cfg config.ResourceType) ([]*string, error) {
+		ids, err := list(ctx, d, scope, cfg)
+		return ids, awsError(err, 0)
+	}
+}
+
+// awsError is err, an error a driver call answered, as cloud-nuke's AWS error checks read it, for a
+// delete whose call had timeout to finish, or 0 for one that had none or for any other call. A delete
+// the timeout ended once AWS had it, timedOut, says what cloud-nuke's own code says of a wait that
+// ran out, which warns, and a later round sends it again; one the timeout ended before the driver
+// started it, cancelled, fails as any other error. Any other driver error reads as an AWS API error:
+// a throttle as ThrottlingException, so the run pauses; else under the AWS code the driver read, so a
+// code cloud-nuke's own code warns of, such as DependencyViolation, warns, and one it fails on, such
+// as TrafficPolicyInUse or DeleteConflict, fails, whatever kind the driver sorted it into; and with
+// no code, a dependency as DependencyViolation, which warns, and any other under its kind. An error
+// the driver did not sort, nil among them, stays as it is.
+func awsError(err error, timeout time.Duration) error {
+	var e *clouddriver.Error
+	if !errors.As(err, &e) || e == nil {
+		return err
+	}
+	if e.Kind == "timedOut" && timeout > 0 {
+		return fmt.Errorf("exceeded max wait time of %s: %w", timeout, err)
+	}
+	code := e.CloudCode
+	switch {
+	case e.Kind == "throttled":
+		code = "ThrottlingException"
+	case code != "":
+	case e.Kind == "dependencyViolation":
+		code = "DependencyViolation"
+	default:
+		code = e.Kind
+	}
+	return &driverAPIError{err: err, code: code, message: e.Message}
+}
+
+// driverAPIError is a driver's error as smithy.APIError, the AWS API error cloud-nuke's error checks,
+// such as util.IsWarningError, read. It says what err says.
+type driverAPIError struct {
+	err           error
+	code, message string
+}
+
+func (e *driverAPIError) Error() string                 { return e.err.Error() }
+func (e *driverAPIError) Unwrap() error                 { return e.err }
+func (e *driverAPIError) ErrorCode() string             { return e.code }
+func (e *driverAPIError) ErrorMessage() string          { return e.message }
+func (e *driverAPIError) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 
 // driverResource is a resource type DriverBacked made.
 type driverResource struct {
@@ -930,7 +1035,12 @@ func (o driverOptions) name(one clouddriver.Resource) string {
 		return one.Tags[o.nameTag]
 	case o.nameProp != "":
 		v, _ := one.Property(o.nameProp).(string)
-		return strings.TrimPrefix(v, o.nameTrim)
+		for _, prefix := range o.nameTrim {
+			if bare, ok := strings.CutPrefix(v, prefix); ok {
+				return bare
+			}
+		}
+		return v
 	case one.Name != "":
 		return one.Name
 	default:
@@ -1012,8 +1122,8 @@ func (l *roundLists) list(ctx context.Context, d *clouddriver.Client, typ, regio
 	if ok {
 		return found, nil
 	}
-	found, unread, err := d.List(ctx, typ, []string{region}, properties)
-	if err = listErr(unread, err); err != nil {
+	found, err := listIn(ctx, d, typ, region, properties)
+	if err != nil {
 		return nil, err
 	}
 	l.mu.Lock()
@@ -1038,23 +1148,55 @@ func (l *roundLists) drop(gone map[string]bool) {
 	}
 }
 
-// listErr is why a list did not read everything: err, or the first scope in unread.
-func listErr(unread []clouddriver.Scope, err error) error {
-	if err != nil || len(unread) == 0 {
-		return err
-	}
-	if unread[0].Error != nil {
-		return unread[0].Error
-	}
-	return fmt.Errorf("the cloud driver could not read %s: %s", unread[0].Scope, unread[0].Status)
+// listIn lists typ in region through d, with each resource's properties when properties is set. It
+// fails when the driver could not read the region, which may hold resources the list did not send.
+// The driver lists nothing in a disabled region: one where AWS does not offer the type holds nothing,
+// so only debug output says so; any other, such as a region where Cloud Control does not serve the
+// type, may hold resources the run cannot see, so a person is told.
+func listIn(ctx context.Context, d *clouddriver.Client, typ, region string, properties bool) ([]clouddriver.Resource, error) {
+	return listFrom(ctx, d, typ, []string{region}, properties)
 }
 
-// nuker deletes what the run selected through the driver. First go every resource of each type
+// listFrom lists typ in scopes, region names or "all", as listIn lists it in one region, and fails
+// when the driver could not read any of them.
+func listFrom(ctx context.Context, d *clouddriver.Client, typ string, scopes any, properties bool) ([]clouddriver.Resource, error) {
+	found, every, err := d.List(ctx, typ, scopes, properties)
+	if err != nil {
+		return nil, err
+	}
+	for _, sc := range every {
+		switch {
+		case sc.Unread():
+			return nil, sc.Error
+		case sc.Status != "disabled":
+		case sc.Reason == "notOffered":
+			logging.Debugf("[cloud driver] did not list %s in %s (%s)", typ, sc.Scope, sc.Reason)
+		default:
+			logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, sc.Scope, sc.Reason)
+		}
+	}
+	return found, nil
+}
+
+// nuker deletes what the run selected through the driver, as deleter does, and has each failure read
+// as an AWS error, as awsError says.
+func (o driverOptions) nuker(st *driverState, driverType string) resource.NukerFunc[*clouddriver.Client] {
+	nuke := o.deleter(st, driverType)
+	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
+		results := nuke(ctx, d, scope, resourceType, identifiers)
+		for i, res := range results {
+			results[i].Error = awsError(res.Error, deleteTimeout(st.known.Listed(res.Identifier).Type))
+		}
+		return results
+	}
+}
+
+// deleter deletes what the run selected through the driver. First go every resource of each type
 // o.alsoAll names, the resources of each type o.also names that reference those selected, and those
 // o.before matches, and o.unset clears what those selected name. Nothing goes first for one the driver
 // will refuse to delete. A selected resource whose delete fails names what of that was not done. What
 // o.after matches to the ones deleted goes last.
-func (o driverOptions) nuker(st *driverState, driverType string) resource.NukerFunc[*clouddriver.Client] {
+func (o driverOptions) deleter(st *driverState, driverType string) resource.NukerFunc[*clouddriver.Client] {
 	// The type's own resources go first, then those of each type AlsoList names, in its order.
 	nuke := st.known.NukerWith(func(typ string) clouddriver.DeleteOptions {
 		return clouddriver.DeleteOptions{Lift: o.lift, Timeout: deleteTimeout(typ)}
@@ -1211,33 +1353,65 @@ func goesOnlyWithAnother(r clouddriver.Resource) bool {
 	return strings.Contains(r.NotDeletableReason, "only with")
 }
 
-// deleteTimeouts are how long a delete call of each driver type may take where cloud-nuke's own code
-// waits longer than DefaultWaitTimeout for the type's resources to go.
+// deleteTimeouts are how long a delete call of each driver type may take, for the types whose
+// resources cloud-nuke's own code waits a bounded time to go: as long as it waits, and at least
+// DefaultWaitTimeout, since a delete through Cloud Control takes longer than the service's own. A type
+// it never waits for, or waits for without end, is not listed, and neither is one whose delete first
+// empties it, as of an S3 bucket's objects, an ECR repository's images or a Backup vault's recovery
+// points, which may take any time: the driver waits until AWS finishes those.
 var deleteTimeouts = map[string]time.Duration{
-	"AWS::CloudFront::Distribution":      cloudfrontDistributionDeployWaitTimeout,
-	"AWS::DocDB::DBInstance":             10 * time.Minute,
-	"AWS::DynamoDB::Table":               10 * time.Minute,
-	"AWS::EKS::Cluster":                  eksWaitTimeout,
-	"AWS::EKS::FargateProfile":           eksWaitTimeout,
-	"AWS::EKS::Nodegroup":                eksWaitTimeout,
-	"AWS::Neptune::DBInstance":           10 * time.Minute,
-	"AWS::OpenSearchService::Domain":     20 * time.Minute,
-	"AWS::RDS::DBInstance":               10 * time.Minute,
-	"AWS::SageMaker::App":                sageMakerMaxWaitTime,
-	"AWS::SageMaker::Domain":             sageMakerMaxWaitTime,
-	"AWS::SageMaker::Endpoint":           sageMakerMaxWaitTime,
-	"AWS::SageMaker::InferenceComponent": sageMakerMaxWaitTime,
-	"AWS::SageMaker::NotebookInstance":   notebookStopWaitDuration + notebookDeleteWaitDuration,
+	"AWS::AutoScaling::AutoScalingGroup":                 DefaultWaitTimeout,
+	"AWS::CloudFront::Distribution":                      cloudfrontDistributionDeployWaitTimeout,
+	"AWS::DocDB::DBCluster":                              DefaultWaitTimeout,
+	"AWS::DocDB::DBInstance":                             10 * time.Minute,
+	"AWS::DocDB::GlobalCluster":                          globalClusterWaitTimeout,
+	"AWS::DynamoDB::Table":                               10 * time.Minute,
+	"AWS::EC2::Instance":                                 DefaultWaitTimeout,
+	"AWS::EC2::NatGateway":                               DefaultWaitTimeout,
+	"AWS::EC2::TransitGatewayAttachment":                 DefaultWaitTimeout,
+	"AWS::EC2::TransitGatewayConnect":                    DefaultWaitTimeout,
+	"AWS::EC2::TransitGatewayVpcAttachment":              DefaultWaitTimeout,
+	"AWS::EC2::VPCEndpoint":                              DefaultWaitTimeout,
+	"AWS::EC2::Volume":                                   DefaultWaitTimeout,
+	"AWS::EFS::MountTarget":                              DefaultWaitTimeout,
+	"AWS::EKS::Cluster":                                  eksWaitTimeout,
+	"AWS::EKS::FargateProfile":                           eksWaitTimeout,
+	"AWS::EKS::Nodegroup":                                eksWaitTimeout,
+	"AWS::ElastiCache::CacheCluster":                     DefaultWaitTimeout,
+	"AWS::ElastiCache::ReplicationGroup":                 DefaultWaitTimeout,
+	"AWS::ElasticLoadBalancing::LoadBalancer":            DefaultWaitTimeout,
+	"AWS::ElasticLoadBalancingV2::LoadBalancer":          DefaultWaitTimeout,
+	"AWS::IAM::ServiceLinkedRole":                        DefaultWaitTimeout,
+	"AWS::Neptune::DBCluster":                            DefaultWaitTimeout,
+	"AWS::Neptune::DBInstance":                           10 * time.Minute,
+	"AWS::Neptune::GlobalCluster":                        globalClusterWaitTimeout,
+	"AWS::OpenSearchService::Domain":                     20 * time.Minute,
+	"AWS::RDS::DBCluster":                                DefaultWaitTimeout,
+	"AWS::RDS::DBInstance":                               10 * time.Minute,
+	"AWS::RDS::GlobalCluster":                            globalClusterWaitTimeout,
+	"AWS::Redshift::Cluster":                             DefaultWaitTimeout,
+	"AWS::SageMaker::App":                                sageMakerMaxWaitTime,
+	"AWS::SageMaker::Domain":                             sageMakerMaxWaitTime,
+	"AWS::SageMaker::InferenceComponent":                 sageMakerMaxWaitTime,
+	"AWS::SageMaker::MlflowTrackingServer":               sageMakerMaxWaitTime,
+	"AWS::SageMaker::NotebookInstance":                   notebookStopWaitDuration + notebookDeleteWaitDuration,
+	"AWS::SageMaker::Space":                              sageMakerMaxWaitTime,
+	"AWS::SageMaker::UserProfile":                        sageMakerMaxWaitTime,
+	"AWS::ServiceDiscovery::Instance":                    DefaultWaitTimeout,
+	"AWS::VpcLattice::ServiceNetworkResourceAssociation": DefaultWaitTimeout,
+	"AWS::VpcLattice::ServiceNetworkServiceAssociation":  DefaultWaitTimeout,
+	"AWS::VpcLattice::ServiceNetworkVpcAssociation":      DefaultWaitTimeout,
 }
 
-// deleteTimeout is how long a delete call of driverType may take: as long as cloud-nuke's own code
-// waits for the type's resources to go, DefaultWaitTimeout unless it waits longer. A delete still
-// running then is a warning, as a wait that runs out is, and a later round tries it again.
+// globalClusterWaitTimeout is how long cloud-nuke's own code waits for an RDS, DocumentDB or Neptune
+// global cluster to go: 90 checks 10 seconds apart.
+const globalClusterWaitTimeout = 15 * time.Minute
+
+// deleteTimeout is how long a delete call of driverType may take, as deleteTimeouts says, or 0 for no
+// limit. A delete still running then warns, as a wait that runs out does, and a later round tries it
+// again.
 func deleteTimeout(driverType string) time.Duration {
-	if d, ok := deleteTimeouts[driverType]; ok {
-		return d
-	}
-	return DefaultWaitTimeout
+	return deleteTimeouts[driverType]
 }
 
 // delete deletes calls, resources that go with those being deleted, in turn, and logs what it deletes
@@ -1250,7 +1424,7 @@ func (p *pass) delete(ctx context.Context, calls [][]clouddriver.Resource, goesW
 	for _, call := range calls {
 		for _, r := range call {
 			with := strings.Join(goesWith[r.ID], ", ")
-			if err := failed[r.ID]; err != nil {
+			if err := awsError(failed[r.ID], deleteTimeout(r.Type)); err != nil {
 				logging.Warnf("Could not delete %s, which goes with %s: %v", r.ID, with, err)
 				p.blame(goesWith[r.ID], "%s was not deleted: %v", r.ID, err)
 				continue
@@ -1278,9 +1452,12 @@ func idsOf(rs []clouddriver.Resource) []string {
 // being deleted. A resource that only references one of its own type, as a security group in another
 // VPC whose rule names a group being deleted, is left, and so is one reached only through another
 // that names a kept resource of a target's type, as a route table in a kept VPC that routes to a
-// peering connection with a deleted one. Within a type, a resource and one it
-// references never share a call, and o.deepest may order them. It logs what it cannot list or delete
-// rather than fail, so the delete that needs them fails with AWS's own reason, and names that.
+// peering connection with a deleted one. One of a type o.alsoVia names, reached only through another,
+// goes only when what it belongs to goes too, so a VPC's delete revokes the rules of its own groups
+// that name another of its groups, and leaves a rule of a group in another VPC. Within a type, a
+// resource and one it references never share a call, o.deepest may order them, and o.oneAtATime may
+// send them one for each target at a time. It logs what it cannot list or delete rather than fail, so
+// the delete that needs them fails with AWS's own reason, and names that.
 func (p *pass) deleteReferencing(ctx context.Context, o driverOptions, targets []clouddriver.Resource) {
 	types, via := o.also, o.alsoVia
 	all := idsOf(targets)
@@ -1332,6 +1509,22 @@ func (p *pass) deleteReferencing(ctx context.Context, o driverOptions, targets [
 			}
 		}
 	}
+	// owned says whether r belongs to a resource of a target's type or one o.also names, as a rule to
+	// the group its GroupId names, and each it belongs to is a target or goes first itself.
+	owned := func(r clouddriver.Resource) bool {
+		owner := false
+		for _, ref := range r.References {
+			typ, _ := p.d.TypeOf(ref.ID)
+			if slices.Contains(via[r.Type], ref.Property) || !targetTypes[typ] && !slices.Contains(types, typ) {
+				continue
+			}
+			if !isTarget[ref.ID] && !reached[typ][ref.ID] {
+				return false
+			}
+			owner = true
+		}
+		return owner
+	}
 	// kept says whether r names a resource of a target's type that is not a target, as a route table
 	// names the VPC it is in. The type is the one a list read, since a driver ID is opaque; the list of
 	// the targets' type read every one in the region, so a resource no list read is of another type.
@@ -1363,6 +1556,10 @@ func (p *pass) deleteReferencing(ctx context.Context, o driverOptions, targets [
 					left[r.ID] = true
 					continue
 				}
+				// Its owner may still be reached, so it is judged again while more is.
+				if via[typ] != nil && !owned(r) {
+					continue
+				}
 				reach(typ, r)
 				grew = true
 			}
@@ -1387,7 +1584,13 @@ func (p *pass) deleteReferencing(ctx context.Context, o driverOptions, targets [
 			refs = append(refs, r)
 		}
 		for _, depth := range byDepth(refs, o.deepest[typ]) {
-			calls = append(calls, clouddriver.InRounds(depth)...)
+			for _, round := range clouddriver.InRounds(depth) {
+				if o.oneAtATime[typ] {
+					calls = append(calls, onePerTarget(round, goesWith)...)
+				} else {
+					calls = append(calls, round)
+				}
+			}
 		}
 	}
 	p.delete(ctx, calls, goesWith)
@@ -1583,10 +1786,7 @@ func (p *pass) deleteAll(ctx context.Context, typ string, targets []clouddriver.
 func (o driverOptions) referenced(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
 	used := map[string]bool{}
 	for _, typ := range o.usedBy {
-		found, unread, err := d.List(ctx, typ, []string{region}, false)
-		if err == nil && len(unread) > 0 {
-			err = unread[0].Error
-		}
+		found, err := listIn(ctx, d, typ, region, false)
 		if err != nil {
 			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it uses: %w", typ, region, err)
 		}
@@ -1628,25 +1828,10 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 		return nil, false, nil
 	}
 	now := time.Now().UTC()
-	stamp := util.FormatTimestamp(now)
-	// The tags keep the shape the cloud gives them: a list of Key and Value, or a map.
-	var tags any = []any{map[string]any{"Key": util.FirstSeenTagKey, "Value": stamp}}
-	shown := one.Property("Tags")
-	switch cur := shown.(type) {
-	case []any:
-		tags = append(cur, map[string]any{"Key": util.FirstSeenTagKey, "Value": stamp})
-	case map[string]any:
-		cur[util.FirstSeenTagKey] = stamp
-		tags = cur
-	}
-	err = d.Update(ctx, one, map[string]any{"Tags": tags})
-	// With a null Tags to show no shape, the list is a guess, which a type that keeps its tags as a map
-	// refuses with invalidParams. The driver changes nothing on that answer, so the map is tried once.
-	var refused *clouddriver.Error
-	if shown == nil && errors.As(err, &refused) && refused.Kind == "invalidParams" {
-		err = d.Update(ctx, one, map[string]any{"Tags": map[string]any{util.FirstSeenTagKey: stamp}})
-	}
-	if err != nil {
+	// Every type that ages by the tag keeps its tags as a list of Key and Value, which the stamp joins.
+	tags, _ := one.Property("Tags").([]any)
+	tags = append(tags, map[string]any{"Key": util.FirstSeenTagKey, "Value": util.FormatTimestamp(now)})
+	if err := d.Update(ctx, one, map[string]any{"Tags": tags}); err != nil {
 		return nil, false, fmt.Errorf("the cloud driver could not stamp its first-seen tag: %w", err)
 	}
 	return &now, true, nil
@@ -1654,10 +1839,7 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 
 // defaultVPCsIn holds the driver ID and the VPC ID, such as vpc-0abc, of each default VPC in region.
 func defaultVPCsIn(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
-	found, unread, err := d.List(ctx, "AWS::EC2::VPC", []string{region}, true)
-	if err == nil && len(unread) > 0 {
-		err = unread[0].Error
-	}
+	found, err := listIn(ctx, d, "AWS::EC2::VPC", region, true)
 	if err != nil {
 		return nil, fmt.Errorf("the cloud driver could not read the VPCs in %s to find the default one: %w", region, err)
 	}
@@ -1731,10 +1913,7 @@ func (o driverOptions) joined(one clouddriver.Resource) string {
 func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, n := range o.namedBy {
-		found, unread, err := d.List(ctx, n.driverType, []string{region}, true)
-		if err == nil && len(unread) > 0 {
-			err = unread[0].Error
-		}
+		found, err := listIn(ctx, d, n.driverType, region, true)
 		if err != nil {
 			return nil, fmt.Errorf("the cloud driver could not read %s in %s to see what it names: %w", n.driverType, region, err)
 		}
@@ -1758,7 +1937,7 @@ func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region 
 // clock, as cloud-nuke's own code leaves out a new OpenSearch domain. Without a time filter, it is
 // judged as FirstSeenAge judges it.
 func FirstSeenAgeFromNextRunWhenTimed() DriverBackedOption {
-	return func(o *driverOptions) { o.firstSeen, o.laterSightTimed = true, true }
+	return func(o *driverOptions) { o.firstSeen, o.firstSeenFromNextRunWhenTimed = true, true }
 }
 
 // IgnoreCreationTime dates a resource by TimeFromProperty's property alone, and leaves one with no
@@ -1809,7 +1988,7 @@ func RefuseWhileHeld(code, theirs, ours string, types ...string) DriverBackedOpt
 }
 
 // refusing is nuke, which deletes only the resources no rule of o.refuse fails; it answers those
-// itself, with the rule's error.
+// itself, with the rule's error, which reads as an AWS error as awsError says.
 func (o driverOptions) refusing(st *driverState, nuke resource.NukerFunc[*clouddriver.Client]) resource.NukerFunc[*clouddriver.Client] {
 	if len(o.refuse) == 0 {
 		return nuke
@@ -1833,6 +2012,7 @@ func (o driverOptions) refusing(st *driverState, nuke resource.NukerFunc[*cloudd
 		var send []*string
 		for _, ident := range identifiers {
 			if err := refused[aws.ToString(ident)]; err != nil {
+				err = awsError(err, 0)
 				logging.Debugf("Not deleting %s: %v", aws.ToString(ident), err)
 				results = append(results, resource.NukeResult{Identifier: aws.ToString(ident), Error: err})
 				continue
@@ -1881,7 +2061,7 @@ func (rule refusal) refused(ctx context.Context, d *clouddriver.Client, listed m
 		switch v := r.Property(rule.set); {
 		case r.ReadError != nil:
 			fail(r.ID, fmt.Errorf("the cloud driver could not read it again to see whether its %s is set: %w", rule.set, r.ReadError))
-		case holds(v):
+		case isSet(v):
 			fail(r.ID, &smithy.GenericAPIError{Code: rule.code, Message: fmt.Sprintf("its %s is still %v", rule.set, v), Fault: smithy.FaultClient})
 		}
 	}
@@ -1900,8 +2080,8 @@ func (rule refusal) held(ctx context.Context, d *clouddriver.Client, listed map[
 	}
 	holders := map[string]string{}
 	for _, typ := range rule.heldBy {
-		found, unread, err := d.List(ctx, typ, "all", true)
-		if err = listErr(unread, err); err != nil {
+		found, err := listFrom(ctx, d, typ, "all", true)
+		if err != nil {
 			return failAll(fmt.Errorf("the cloud driver could not list %s everywhere to see whether one still holds it: %w", typ, err))
 		}
 		for _, r := range found {
@@ -1924,20 +2104,4 @@ func (rule refusal) held(ctx context.Context, d *clouddriver.Client, listed map[
 		}
 	}
 	return out
-}
-
-// holds says whether v, a property's value, holds anything: it is not missing, nor an empty string,
-// list or object.
-func holds(v any) bool {
-	switch v := v.(type) {
-	case nil:
-		return false
-	case string:
-		return v != ""
-	case []any:
-		return len(v) > 0
-	case map[string]any:
-		return len(v) > 0
-	}
-	return true
 }

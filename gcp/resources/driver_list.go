@@ -70,7 +70,7 @@ func judgeScopes(typ string, scopes []clouddriver.Scope, keeps func(scope string
 		case sc.Status == "ok":
 			read++
 		case sc.Unread():
-			logging.Debugf("[cloud driver] could not list %s in %s: %v", typ, sc.Scope, scopeError(sc))
+			logging.Debugf("[cloud driver] could not list %s in %s: %v", typ, sc.Scope, sc.Error)
 			unread = append(unread, sc)
 		case sc.Reason == "notOffered":
 			logging.Debugf("[cloud driver] did not list %s in %s (%s)", typ, sc.Scope, sc.Reason)
@@ -80,7 +80,7 @@ func judgeScopes(typ string, scopes []clouddriver.Scope, keeps func(scope string
 	}
 	if read == 0 && len(unread) > 0 {
 		last := unread[len(unread)-1]
-		return fmt.Errorf("the cloud driver could not read %s in any of the %d locations this run asks for, the last failure in %s: %w", typ, len(unread), last.Scope, scopeError(last))
+		return fmt.Errorf("the cloud driver could not read %s in any of the %d locations this run asks for, the last failure in %s: %w", typ, len(unread), last.Scope, last.Error)
 	}
 	if read == 0 && len(hidden["apiDisabled"]) > 0 {
 		return APIDisabledError{DriverType: typ}
@@ -104,14 +104,6 @@ func placeOf(scope string) string {
 		return "other locations"
 	}
 	return scope
-}
-
-// scopeError is why the driver could not read sc, which a status the client does not know may not say.
-func scopeError(sc clouddriver.Scope) error {
-	if sc.Error == nil {
-		return fmt.Errorf("its status is %s", sc.Status)
-	}
-	return sc.Error
 }
 
 // deletable reports whether the driver says one can be deleted, logging why not when it cannot.

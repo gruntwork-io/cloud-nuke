@@ -43,7 +43,16 @@ const (
 	timeoutsEnv = "CLOUDDRIVERTEST_TIMEOUTS"
 	// stoppedEnv names a file the stand-in appends a line to when its input closes.
 	stoppedEnv = "CLOUDDRIVERTEST_STOPPED"
+	// maxParallelEnv holds the maxParallel the stand-in's configure answers.
+	maxParallelEnv = "CLOUDDRIVERTEST_MAX_PARALLEL"
 )
+
+// UseMaxParallel has the stand-in Use started answer configure with maxParallel n, as a driver that
+// makes n cloud calls at once. Without it, the stand-in answers the protocol's default, 8.
+func UseMaxParallel(t *testing.T, n int) {
+	t.Helper()
+	t.Setenv(maxParallelEnv, strconv.Itoa(n))
+}
 
 // drop is a reference the stand-in stops reporting: Holder's to Referenced, once it deletes Deleted.
 type drop struct{ Deleted, Holder, Referenced string }
@@ -170,7 +179,8 @@ func ServeIfAsked() {
 //   - "/gone" and "/scheduled" are answered alreadyGone and scheduled;
 //   - "/unanswered" is left out of the delete's results;
 //   - "/odd" is answered with a status the protocol does not define;
-//   - "/slow" fails its delete with timedOut, as when the call's timeout ran out.
+//   - "/slow" fails its delete with timedOut, as when the call's timeout ran out after the delete began;
+//   - "/cancelled" fails its delete with cancelled, as when it ran out before the delete began.
 func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	t.Helper()
 	raw, err := json.Marshal(resources)
@@ -217,7 +227,11 @@ func serve(resources []clouddriver.Resource) {
 		}
 		switch req.Method {
 		case "configure":
-			answer(map[string]any{"cloud": os.Getenv(cloudEnv)})
+			maxParallel, err := strconv.Atoi(os.Getenv(maxParallelEnv))
+			if err != nil {
+				maxParallel = 8
+			}
+			answer(map[string]any{"cloud": os.Getenv(cloudEnv), "maxParallel": maxParallel})
 		case "types":
 			var types []clouddriver.Type
 			_ = json.Unmarshal([]byte(os.Getenv(typesEnv)), &types)
@@ -330,6 +344,8 @@ func serve(resources []clouddriver.Resource) {
 					results = append(results, map[string]any{"id": id, "status": "pending"})
 				case strings.HasSuffix(id, "/slow"):
 					results = append(results, fail(id, "timedOut", "the delete of "+id+" did not finish in time"))
+				case strings.HasSuffix(id, "/cancelled"):
+					results = append(results, fail(id, "cancelled", "the delete of "+id+" never started"))
 				default:
 					deleted[id] = true
 					results = append(results, map[string]any{"id": id, "status": "deleted"})
@@ -377,17 +393,6 @@ func serve(resources []clouddriver.Resource) {
 			}
 			if strings.HasSuffix(p.ID, "/unstampable") {
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "not allowed to tag " + p.ID, "data": map[string]any{"kind": "accessDenied"}}})
-				continue
-			}
-			// "/map-tags" keeps its tags as a map, so it refuses a list of them with invalidParams, as
-			// the driver does; "/map-tags-denied" refuses the list with accessDenied instead.
-			var patch struct {
-				Tags json.RawMessage `json:"Tags"`
-			}
-			_ = json.Unmarshal(p.Patch, &patch)
-			if strings.HasPrefix(string(patch.Tags), "[") && (strings.HasSuffix(p.ID, "/map-tags") || strings.HasSuffix(p.ID, "/map-tags-denied")) {
-				kind := map[bool]string{true: "invalidParams", false: "accessDenied"}[strings.HasSuffix(p.ID, "/map-tags")]
-				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32000, "message": "Tags is not a list", "data": map[string]any{"kind": kind}}})
 				continue
 			}
 			if expect, empty := expectIn(p.Expect); empty || !expect.matches(current) {

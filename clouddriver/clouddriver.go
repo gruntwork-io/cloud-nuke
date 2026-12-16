@@ -14,15 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/aws/smithy-go"
 
 	"github.com/gruntwork-io/cloud-nuke/logging"
 )
@@ -100,13 +97,12 @@ type DeleteResult struct {
 	Error  *Error `json:"error"`
 }
 
-// Error is a driver's error, sorted into one of the protocol's kinds.
+// Error is a driver's error, sorted into one of the protocol's kinds, with the cloud's own code for it
+// when the driver read one.
 type Error struct {
 	Kind      string `json:"kind"`
 	Message   string `json:"message"`
 	CloudCode string `json:"cloudCode"`
-	// cloud is the cloud of the driver that answered it, aws or gcp, which ErrorCode reads.
-	cloud string
 }
 
 // Error says what failed. A nil *Error, which a driver that breaks the protocol can leave where an
@@ -117,34 +113,6 @@ func (e *Error) Error() string {
 	}
 	return e.Kind + ": " + e.Message
 }
-
-// ErrorCode is the code cloud-nuke's error checks, such as util.IsWarningError, read from e: the
-// cloud's own code, except for a throttle, which reads as AWS's ThrottlingException on any cloud, so
-// a throttle still pauses the run. On AWS a dependency reads as DependencyViolation too, since the
-// driver may tell one from a message whose code does not say so, and cloud-nuke's own AWS code warns
-// of it. On Google Cloud it keeps its own code, and fails, as cloud-nuke's own GCP code does.
-func (e *Error) ErrorCode() string {
-	switch {
-	case e == nil:
-		return ""
-	case e.Kind == "throttled":
-		return "ThrottlingException"
-	case e.Kind == "dependencyViolation" && e.cloud == "aws":
-		return "DependencyViolation"
-	case e.CloudCode != "":
-		return e.CloudCode
-	}
-	return e.Kind
-}
-
-// ErrorMessage and ErrorFault complete smithy.APIError, the interface cloud-nuke's error checks read.
-func (e *Error) ErrorMessage() string {
-	if e == nil {
-		return ""
-	}
-	return e.Message
-}
-func (e *Error) ErrorFault() smithy.ErrorFault { return smithy.FaultUnknown }
 
 // retried are the kinds of a configure failure that may pass on another try. Open keeps any other,
 // such as accessDenied, as the driver's failure for the rest of the run.
@@ -168,8 +136,8 @@ type Client struct {
 
 	// key is the client's entry in open.
 	key string
-	// cloud is the cloud configure said the driver serves, aws or gcp.
-	cloud string
+	// maxParallel is how many cloud calls configure said the driver makes at once.
+	maxParallel int
 	// proc is the driver's process, and exited is closed once it has exited and exit says how. Both are
 	// nil for a client with no process.
 	proc   *os.Process
@@ -344,7 +312,7 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	var configured struct {
-		Cloud string `json:"cloud"`
+		MaxParallel int `json:"maxParallel"`
 	}
 	if err := d.call(handshake, "configure", params, &configured); err != nil {
 		d.stop(refusedStopTimeout)
@@ -365,7 +333,7 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 		}
 		return nil, stalled || lasting(err), err
 	}
-	d.cloud = configured.Cloud
+	d.maxParallel = configured.MaxParallel
 	return d, false, nil
 }
 
@@ -699,7 +667,7 @@ func (d *Client) request(ctx context.Context, method string, params, out any) (i
 		}
 		if r.Error != nil {
 			if r.Error.Data != nil && r.Error.Data.Kind != "" {
-				return id, &Error{Kind: r.Error.Data.Kind, Message: r.Error.Message, CloudCode: r.Error.Data.CloudCode, cloud: d.cloud}
+				return id, &Error{Kind: r.Error.Data.Kind, Message: r.Error.Message, CloudCode: r.Error.Data.CloudCode}
 			}
 			return id, errors.New(r.Error.Message)
 		}
@@ -741,15 +709,6 @@ func (d *Client) forget(id int) {
 	delete(d.garbled, id)
 }
 
-// own marks errors as the driver's, so they read as its cloud's errors.
-func (d *Client) own(errs ...*Error) {
-	for _, e := range errs {
-		if e != nil {
-			e.cloud = d.cloud
-		}
-	}
-}
-
 // TypeOf is the type of the resource with the driver ID id, as a list or a get through d returned it,
 // such as AWS::EC2::VPC. The protocol keeps IDs opaque, so a caller reads a type here rather than from
 // an ID. It is false for an ID no list or get returned, such as one only a reference names.
@@ -761,41 +720,11 @@ func (d *Client) TypeOf(id string) (string, bool) {
 }
 
 // List lists typ in scopes, such as region names, or "all", with each resource's properties when
-// includeProperties is set. It returns every resource read, and the scopes the driver could not read, which
-// hold resources the run cannot see. It logs the scopes the driver could not list typ in.
+// includeProperties is set. It returns every resource read, and how the list went in each scope, so a
+// caller judges each against what its run asks for. A list that lost a resource on the way could look
+// complete, so it fails whole: when a resource it sent cannot be read, or when what arrived differs
+// from the count the driver answers. Each scope the driver did not read says why.
 func (d *Client) List(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
-	found, every, err := d.list(ctx, typ, scopes, includeProperties)
-	if err != nil {
-		return nil, nil, err
-	}
-	var unread []Scope
-	disabled := map[string][]string{}
-	for _, sc := range every {
-		switch {
-		case sc.Unread():
-			unread = append(unread, sc)
-		case sc.Status == "disabled":
-			disabled[sc.Reason] = append(disabled[sc.Reason], sc.Scope)
-		}
-	}
-	for _, reason := range slices.Sorted(maps.Keys(disabled)) {
-		logDisabled(typ, reason, disabled[reason])
-	}
-	return found, unread, nil
-}
-
-// ListEveryScope lists typ as List does, but returns how the list went in every scope, ok and disabled
-// ones among them, and logs nothing about them, for a caller that judges each scope against what its
-// run asks for.
-func (d *Client) ListEveryScope(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
-	return d.list(ctx, typ, scopes, includeProperties)
-}
-
-// list sends a list of typ in scopes and returns every resource it read and how it went in each scope.
-// A list that lost a resource on the way could look complete, so it fails whole: when a resource it
-// sent cannot be read, or when what arrived differs from the count the driver answers. Every error in
-// what it returns reads as its cloud's, and each scope the driver did not read says why.
-func (d *Client) list(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
 	var result struct {
 		Count  *int    `json:"count"`
 		Scopes []Scope `json:"scopes"`
@@ -825,32 +754,14 @@ func (d *Client) list(ctx context.Context, typ string, scopes any, includeProper
 		d.typeOf[r.ID] = r.Type
 	}
 	d.mu.Unlock()
-	for _, r := range found {
-		d.own(r.ReadError)
-	}
 	for i := range result.Scopes {
 		sc := &result.Scopes[i]
 		// The protocol has an unknown scope say why, but a status added later need not.
 		if sc.Unread() && sc.Error == nil {
 			sc.Error = &Error{Kind: "internal", Message: fmt.Sprintf("the cloud driver did not read %s in %s: it answered %s, with no reason", typ, sc.Scope, sc.Status)}
 		}
-		d.own(sc.Error)
 	}
 	return found, result.Scopes, nil
-}
-
-// logDisabled says, once for a list, that the driver could not list typ in scopes, for reason. The
-// driver lists nothing in a disabled scope. One where the cloud does not offer the type holds
-// nothing, and one whose Google API is off is skipped quietly, as cloud-nuke's own GCP types skip
-// it. Any other, such as a region where Cloud Control does not serve the type, may hold resources the
-// run cannot see, so a person is told.
-func logDisabled(typ, reason string, scopes []string) {
-	where := strings.Join(scopes, ", ")
-	if reason == "notOffered" || reason == "apiDisabled" {
-		logging.Debugf("[cloud driver] did not list %s in %s (%s)", typ, where, reason)
-		return
-	}
-	logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, where, reason)
 }
 
 // Delete deletes each listed resource in one call, taking along what its delete cascades to, as
@@ -877,9 +788,6 @@ func (d *Client) Delete(ctx context.Context, listed []Resource, o DeleteOptions)
 		params["timeoutSeconds"] = seconds
 	}
 	err := d.call(ctx, "delete", params, &result)
-	for _, r := range result.Results {
-		d.own(r.Error)
-	}
 	return result.Results, err
 }
 
@@ -904,12 +812,8 @@ func (d *Client) Get(ctx context.Context, ids []string, includeProperties bool) 
 	d.mu.Lock()
 	for _, r := range result.Resources {
 		d.typeOf[r.ID] = r.Type
-		d.own(r.ReadError)
 	}
 	d.mu.Unlock()
-	for _, e := range result.Errors {
-		d.own(e.Error)
-	}
 	return result.Resources, result.Errors, err
 }
 
