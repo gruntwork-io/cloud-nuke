@@ -703,11 +703,12 @@ func logDisabled(typ, reason string, scopes []string) {
 	logging.Warnf("[cloud driver] could not list %s in %s (%s); any there are left alone", typ, where, reason)
 }
 
-// Delete deletes each listed resource, taking along what its delete cascades to, as cloud-nuke means
-// to remove everything it selected, and turning off first the protections the driver can lift when
-// lift is set. It sends the uid and creation time the list read, so the driver refuses, as
-// expectMismatch, a resource that was replaced by another of the same name since.
-func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]DeleteResult, error) {
+// Delete deletes each listed resource in one call, taking along what its delete cascades to, as
+// cloud-nuke means to remove everything it selected, and as o says: turning off first the protections
+// the driver can lift, and for how long the call may run. It sends the uid and creation time the list
+// read, so the driver refuses, as expectMismatch, a resource that was replaced by another of the same
+// name since.
+func (d *Client) Delete(ctx context.Context, listed []Resource, o DeleteOptions) ([]DeleteResult, error) {
 	ids := make([]any, len(listed))
 	for i, r := range listed {
 		ids[i] = r.ID
@@ -719,8 +720,11 @@ func (d *Client) Delete(ctx context.Context, listed []Resource, lift bool) ([]De
 		Results []DeleteResult `json:"results"`
 	}
 	params := map[string]any{"ids": ids, "allowCascade": true}
-	if lift {
+	if o.Lift {
 		params["liftProtections"] = true
+	}
+	if seconds := o.timeoutSeconds(); seconds > 0 {
+		params["timeoutSeconds"] = seconds
 	}
 	err := d.call(ctx, "delete", params, &result)
 	for _, r := range result.Results {

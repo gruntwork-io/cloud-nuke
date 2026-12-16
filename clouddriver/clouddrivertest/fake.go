@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +33,56 @@ const (
 	cloudEnv = "CLOUDDRIVERTEST_CLOUD"
 	// disabledEnv holds the scopes the stand-in cannot list, each with its reason, as JSON.
 	disabledEnv = "CLOUDDRIVERTEST_DISABLED"
+	// dropsEnv holds, as JSON, the references the stand-in stops reporting once it deletes a resource.
+	dropsEnv = "CLOUDDRIVERTEST_DROPS"
+	// listsEnv names a file the stand-in appends each list to, as its type and whether it asked for
+	// properties, one list per line.
+	listsEnv = "CLOUDDRIVERTEST_LISTS"
+	// timeoutsEnv names a file the stand-in appends each delete call's timeoutSeconds to, 0 for none,
+	// one call per line.
+	timeoutsEnv = "CLOUDDRIVERTEST_TIMEOUTS"
 )
+
+// drop is a reference the stand-in stops reporting: Holder's to Referenced, once it deletes Deleted.
+type drop struct{ Deleted, Holder, Referenced string }
+
+// DropsReference has the stand-in stop reporting holder's references to referenced, in a list or a
+// get, once it deletes deleted, as revoking a security group's rule takes away the reference that rule
+// gave the group. Call it before cloud-nuke starts the stand-in.
+func DropsReference(t *testing.T, deleted, holder, referenced string) {
+	t.Helper()
+	var drops []drop
+	_ = json.Unmarshal([]byte(os.Getenv(dropsEnv)), &drops)
+	raw, err := json.Marshal(append(drops, drop{deleted, holder, referenced}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(dropsEnv, string(raw))
+}
+
+// Lists returns each list the stand-in answered so far in the test, as its type, followed by " with
+// properties" when it asked for them.
+func Lists(t *testing.T) []string {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(listsEnv))
+	return strings.FieldsFunc(string(b), func(r rune) bool { return r == '\n' })
+}
+
+// DeleteTimeouts returns the timeoutSeconds each delete call sent so far in the test, 0 for one that
+// sent none, in order.
+func DeleteTimeouts(t *testing.T) []int {
+	t.Helper()
+	b, _ := os.ReadFile(os.Getenv(timeoutsEnv))
+	var out []int
+	for _, field := range strings.Fields(string(b)) {
+		n, err := strconv.Atoi(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, n)
+	}
+	return out
+}
 
 // DisableScopes has the stand-in Use started report each scope in reasons as disabled, for its reason,
 // such as regionNotEnabled or notOffered, as the driver does a scope it cannot list a type in. A list
@@ -110,7 +160,8 @@ func ServeIfAsked() {
 //   - "/refused" fails its delete with dependencyViolation;
 //   - "/gone" and "/scheduled" are answered alreadyGone and scheduled;
 //   - "/unanswered" is left out of the delete's results;
-//   - "/odd" is answered with a status the protocol does not define.
+//   - "/odd" is answered with a status the protocol does not define;
+//   - "/slow" fails its delete with timedOut, as when the call's timeout ran out.
 func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	t.Helper()
 	raw, err := json.Marshal(resources)
@@ -121,6 +172,8 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	t.Setenv(deletedEnv, filepath.Join(t.TempDir(), "deleted"))
 	t.Setenv(updatedEnv, filepath.Join(t.TempDir(), "updated"))
 	t.Setenv(callsEnv, filepath.Join(t.TempDir(), "calls"))
+	t.Setenv(listsEnv, filepath.Join(t.TempDir(), "lists"))
+	t.Setenv(timeoutsEnv, filepath.Join(t.TempDir(), "timeouts"))
 	t.Setenv(cloudEnv, cloud)
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
@@ -128,6 +181,16 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 func serve(resources []clouddriver.Resource) {
 	var disabled map[string]string
 	_ = json.Unmarshal([]byte(os.Getenv(disabledEnv)), &disabled)
+	var drops []drop
+	_ = json.Unmarshal([]byte(os.Getenv(dropsEnv)), &drops)
+	deleted := map[string]bool{}
+	// current is r as a list or a get reads it now, without the references a delete took away.
+	current := func(r clouddriver.Resource) clouddriver.Resource {
+		r.References = slices.DeleteFunc(slices.Clone(r.References), func(ref clouddriver.Reference) bool {
+			return slices.ContainsFunc(drops, func(d drop) bool { return deleted[d.Deleted] && d.Holder == r.ID && d.Referenced == ref.ID })
+		})
+		return r
+	}
 	out := json.NewEncoder(os.Stdout)
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
@@ -156,6 +219,7 @@ func serve(resources []clouddriver.Resource) {
 				IncludeProperties bool            `json:"includeProperties"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			appendLine(listsEnv, p.Type+map[bool]string{true: " with properties"}[p.IncludeProperties])
 			scopes := scopesOf(p.Scopes, resources, disabled)
 			n := 0
 			unread := map[string]bool{}
@@ -172,7 +236,7 @@ func serve(resources []clouddriver.Resource) {
 				if !p.IncludeProperties {
 					r.Properties = nil
 				}
-				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"requestId": req.ID, "resource": r}})
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "list.item", "params": map[string]any{"requestId": req.ID, "resource": current(r)}})
 			}
 			var statuses []any
 			for _, sc := range scopes {
@@ -192,8 +256,10 @@ func serve(resources []clouddriver.Resource) {
 				IDs             []json.RawMessage `json:"ids"`
 				AllowCascade    bool              `json:"allowCascade"`
 				LiftProtections bool              `json:"liftProtections"`
+				TimeoutSeconds  int               `json:"timeoutSeconds"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			appendLine(timeoutsEnv, strconv.Itoa(p.TimeoutSeconds))
 			// The driver refuses a delete of more than 100 IDs whole.
 			if len(p.IDs) > 100 {
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": "a delete takes at most 100 ids"}})
@@ -255,7 +321,10 @@ func serve(resources []clouddriver.Resource) {
 				case strings.HasSuffix(id, "/unanswered"):
 				case strings.HasSuffix(id, "/odd"):
 					results = append(results, map[string]any{"id": id, "status": "pending"})
+				case strings.HasSuffix(id, "/slow"):
+					results = append(results, fail(id, "timedOut", "the delete of "+id+" did not finish in time"))
 				default:
+					deleted[id] = true
 					results = append(results, map[string]any{"id": id, "status": "deleted"})
 					if f, err := os.OpenFile(os.Getenv(deletedEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 						_, _ = f.WriteString(id + "\n")
@@ -286,7 +355,7 @@ func serve(resources []clouddriver.Resource) {
 				if !p.IncludeProperties {
 					r.Properties = nil
 				}
-				read = append(read, r)
+				read = append(read, current(r))
 			}
 			answer(map[string]any{"resources": read, "errors": failed})
 		case "update":
@@ -333,6 +402,14 @@ func serve(resources []clouddriver.Resource) {
 		default:
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "unknown method " + req.Method}})
 		}
+	}
+}
+
+// appendLine appends line to the file the environment variable env names.
+func appendLine(env, line string) {
+	if f, err := os.OpenFile(os.Getenv(env), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+		_, _ = f.WriteString(line + "\n")
+		_ = f.Close()
 	}
 }
 

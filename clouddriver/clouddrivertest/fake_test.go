@@ -71,7 +71,7 @@ func TestAResourceInADisabledScopeCannotBeReached(t *testing.T) {
 	r := clouddriver.Resource{ID: "aws/vpc/eu-south-2/b", Type: vpc, Scope: "eu-south-2", Deletable: true}
 	DisableScopes(t, map[string]string{"eu-south-2": "regionNotEnabled"})
 	c := open(t, "aws", []clouddriver.Resource{r})
-	results, err := c.Delete(context.Background(), []clouddriver.Resource{r}, false)
+	results, err := c.Delete(context.Background(), []clouddriver.Resource{r}, clouddriver.DeleteOptions{})
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.Equal(t, "accessDenied", results[0].Error.Kind)
@@ -86,7 +86,7 @@ func TestAResourceInADisabledScopeCannotBeReached(t *testing.T) {
 func TestADeleteThatNamesAnIDTwiceIsRefused(t *testing.T) {
 	r := clouddriver.Resource{ID: "aws/vpc/us-east-1/a", Type: vpc, Scope: "us-east-1", Deletable: true}
 	c := open(t, "aws", []clouddriver.Resource{r})
-	_, err := c.Delete(context.Background(), []clouddriver.Resource{r, r}, false)
+	_, err := c.Delete(context.Background(), []clouddriver.Resource{r, r}, clouddriver.DeleteOptions{})
 	var e *clouddriver.Error
 	require.ErrorAs(t, err, &e)
 	require.Equal(t, "invalidParams", e.Kind)
@@ -100,7 +100,7 @@ func TestADeleteOfAReplacedResourceIsAnExpectMismatch(t *testing.T) {
 	c := open(t, "aws", []clouddriver.Resource{held})
 	listed := held
 	listed.UID = "old"
-	results, err := c.Delete(context.Background(), []clouddriver.Resource{listed}, false)
+	results, err := c.Delete(context.Background(), []clouddriver.Resource{listed}, clouddriver.DeleteOptions{})
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 	require.Equal(t, "expectMismatch", results[0].Error.Kind)
@@ -113,7 +113,7 @@ func TestTheStandInServesTheCloudItIsUsedFor(t *testing.T) {
 		t.Run(cloud, func(t *testing.T) {
 			r := clouddriver.Resource{ID: cloud + "/net/refused", Type: vpc, Scope: "global", Deletable: true}
 			c := open(t, cloud, []clouddriver.Resource{r})
-			results, err := c.Delete(context.Background(), []clouddriver.Resource{r}, false)
+			results, err := c.Delete(context.Background(), []clouddriver.Resource{r}, clouddriver.DeleteOptions{})
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			require.Equal(t, warns, util.IsWarningError(results[0].Error))

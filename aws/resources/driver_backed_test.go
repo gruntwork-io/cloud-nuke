@@ -253,18 +253,18 @@ func TestADeleteExpectsTheResourceItsListRead(t *testing.T) {
 
 	replaced := listed
 	replaced.UID = "AROA0"
-	results, err := d.Delete(context.Background(), []clouddriver.Resource{replaced}, false)
+	results, err := d.Delete(context.Background(), []clouddriver.Resource{replaced}, clouddriver.DeleteOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "expectMismatch", results[0].Error.Kind, "a role recreated under the same name since the list")
 
 	older := listed
 	earlier := at.Add(-time.Hour)
 	older.CreatedAt = &earlier
-	results, err = d.Delete(context.Background(), []clouddriver.Resource{older}, false)
+	results, err = d.Delete(context.Background(), []clouddriver.Resource{older}, clouddriver.DeleteOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "expectMismatch", results[0].Error.Kind, "a role created at another time than the list read")
 
-	results, err = d.Delete(context.Background(), []clouddriver.Resource{listed}, false)
+	results, err = d.Delete(context.Background(), []clouddriver.Resource{listed}, clouddriver.DeleteOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "deleted", results[0].Status)
 }
@@ -945,9 +945,9 @@ func TestTwoGroupsThatNameEachOtherAreBothDeleted(t *testing.T) {
 	require.Equal(t, [][]string{{ab}, {ba}, {a}, {b}}, clouddrivertest.DeleteCalls(t))
 }
 
-// A resource that one not deleted references is not sent, as the protocol asks, and fails as a
-// dependency, so a later round tries it again: the second of two groups that name each other waits
-// for the first.
+// A resource that one not deleted references is not sent, as the protocol asks: the second of two
+// groups that name each other waits for the first. It fails, so a later round tries it again, and
+// fails the run unless one deletes it, since nothing tried it: no warning hides it.
 func TestAResourceThatAFailedOneReferencesIsNotSent(t *testing.T) {
 	const sg = "AWS::EC2::SecurityGroup"
 	a, b := "aws/"+sg+"/us-east-1/sg-a/refused", "aws/"+sg+"/us-east-1/sg-b"
@@ -958,10 +958,151 @@ func TestAResourceThatAFailedOneReferencesIsNotSent(t *testing.T) {
 	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
 	require.NoError(t, err)
 	results, err := r.Nuke(context.Background(), ids)
-	require.NoError(t, err, "both are warnings")
-	require.ErrorContains(t, results[1].Error, a+", which references "+b+", was not deleted")
-	require.True(t, util.IsWarningError(results[1].Error))
+	require.Error(t, err, "the group not tried fails")
+	require.True(t, util.IsWarningError(results[0].Error), "AWS refused the first")
+	require.ErrorContains(t, results[1].Error, a+", which references "+b+", was not deleted, so its delete was not tried")
+	require.False(t, util.IsWarningError(results[1].Error))
 	require.Equal(t, [][]string{{a}}, clouddrivertest.DeleteCalls(t))
+}
+
+// A delete orders and holds back resources by the references the driver reads just before it, not
+// those the list read: once a group's rule that names another group being deleted is revoked first,
+// the two go in one call, and a failure of the first does not hold back the second.
+func TestADeleteOrdersByWhatResourcesReferenceOnceWhatGoesFirstIsGone(t *testing.T) {
+	const sg, ingress = "AWS::EC2::SecurityGroup", "AWS::EC2::SecurityGroupIngress"
+	a, b := "aws/"+sg+"/us-east-1/sg-a/refused", "aws/"+sg+"/us-east-1/sg-b"
+	ab := "aws/" + ingress + "/us-east-1/sgr-ab"
+	clouddrivertest.DropsReference(t, ab, a, b)
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: a, Type: sg, Scope: "us-east-1", Name: "a", UID: "sg-a", Deletable: true, References: []clouddriver.Reference{{ID: b, Property: "SecurityGroupIngress.SourceSecurityGroupId"}}},
+		{ID: b, Type: sg, Scope: "us-east-1", Name: "b", UID: "sg-b", Deletable: true},
+		{ID: ab, Type: ingress, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: a, Property: "GroupId"}, {ID: b, Property: "SourceSecurityGroupId"}}},
+	}, NewSecurityGroup(), sg, AlsoDeleteNamedBy(ingress, "SourceSecurityGroupId"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	results, err := r.Nuke(context.Background(), ids)
+	require.NoError(t, err, "AWS refused a, which warns")
+	require.True(t, util.IsWarningError(results[0].Error))
+	require.NoError(t, results[1].Error)
+	require.Equal(t, [][]string{{ab}, {a, b}}, clouddrivertest.DeleteCalls(t))
+	require.Equal(t, []string{ab, b}, clouddrivertest.Deleted(t))
+}
+
+// Each delete call may run as long as cloud-nuke's own code waits for the type's resources to go,
+// DefaultWaitTimeout unless it waits longer, as for EKS; on AWS, a delete that runs out of time is a
+// warning, as a wait that runs out is, so a later round tries it again.
+func TestADeleteMayRunAsLongAsCloudNukesOwnCodeWaits(t *testing.T) {
+	const cluster, nodegroup = "AWS::EKS::Cluster", "AWS::EKS::Nodegroup"
+	c := "aws/" + cluster + "/us-east-1/c-1/refused"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: c, Type: cluster, Scope: "us-east-1", Name: "c-1", Deletable: true},
+		{ID: "aws/" + nodegroup + "/us-east-1/ng-1/slow", Type: nodegroup, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: c, Property: "ClusterName"}}},
+	}, NewEKSClusters(), cluster, AlsoDelete(nodegroup))
+	results, err := r.Nuke(context.Background(), listAll(t, r))
+	require.NoError(t, err)
+	require.Equal(t, []int{1800, 1800}, clouddrivertest.DeleteTimeouts(t))
+	require.ErrorContains(t, results[0].Error, "was not deleted: exceeded max wait time of 30m0s: timedOut")
+
+	const group = "AWS::EC2::SecurityGroup"
+	r = driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + group + "/us-east-1/sg-1/slow", Type: group, Scope: "us-east-1", Name: "sg-1", Deletable: true},
+	}, NewSecurityGroup(), group)
+	results, err = r.Nuke(context.Background(), listAll(t, r))
+	require.NoError(t, err, "a delete that ran out of time warns")
+	require.Equal(t, []int{300}, clouddrivertest.DeleteTimeouts(t))
+	require.ErrorContains(t, results[0].Error, "exceeded max wait time of 5m0s")
+	require.True(t, util.IsWarningError(results[0].Error))
+}
+
+// A key pair's Systems Manager parameters are listed only once a key pair passes every other rule,
+// and when they cannot be read, only the key pairs whose delete may take one are left out, with a
+// warning, rather than the type failing.
+func TestKeyPairsReadTheirParametersOnlyWhenNeeded(t *testing.T) {
+	const kp, param = "AWS::EC2::KeyPair", "AWS::SSM::Parameter"
+	ssm := func(c config.Config) config.ResourceType { return c.SSMParameter }
+	unreadable := clouddriver.Resource{ID: "aws/" + param + "/us-east-1/app/unreadable", Type: param, Scope: "us-east-1", Name: "/app", Deletable: true}
+	r := driverBacked(t, []clouddriver.Resource{unreadable}, NewEC2KeyPairs(), kp, IdentifyByProperty("KeyPairId"), SkipWhenCascadeKept(param, "/ec2/keypair/", "KeyPairId", ssm))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Equal(t, []string{kp + " with properties"}, clouddrivertest.Lists(t), "no key pair, so no parameter is read")
+
+	r = driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + kp + "/us-east-1/doomed", Type: kp, Scope: "us-east-1", Name: "doomed", Deletable: true, Properties: json.RawMessage(`{"KeyPairId":"key-1"}`)},
+		{ID: "aws/" + kp + "/us-east-1/kept", Type: kp, Scope: "us-east-1", Name: "kept", Deletable: true, Properties: json.RawMessage(`{"KeyPairId":"key-2"}`)},
+		unreadable,
+	}, NewEC2KeyPairs(), kp, IdentifyByProperty("KeyPairId"), SkipWhenCascadeKept(param, "/ec2/keypair/", "KeyPairId", ssm))
+	keepDoomed := config.Config{EC2KeyPairs: config.ResourceType{IncludeRule: config.FilterRule{NamesRegExp: matching("^doomed$")}}}
+	ids, err = r.GetAndSetIdentifiers(context.Background(), keepDoomed)
+	require.NoError(t, err, "only the key pairs whose parameter is unknown are left out")
+	require.Empty(t, ids)
+	require.Equal(t, []string{kp + " with properties", param}, clouddrivertest.Lists(t))
+}
+
+// What another type tells of a type's resources is listed only when a resource of the type needs
+// it, so a region where the type has none reads nothing more, and an unreadable guard fails nothing.
+func TestAListReadsWhatGuardsItOnlyWhenNeeded(t *testing.T) {
+	const dhcp, vpc, alias = "AWS::EC2::DHCPOptions", "AWS::EC2::VPC", "AWS::KMS::Alias"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + vpc + "/us-east-1/vpc-1/unreadable", Type: vpc, Scope: "us-east-1"},
+		{ID: "aws/" + alias + "/us-east-1/alias/a/unreadable", Type: alias, Scope: "us-east-1"},
+	}, NewEC2DhcpOptions(), dhcp, SkipWhenNamedBy(vpc, "DhcpOptionsId", "IsDefault", "true"), SkipWhenReferencedBy(vpc),
+		NamesFromReferencing(alias, "TargetKeyId", "alias/", nil), TagsFromParent(alias, "AliasName"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Empty(t, ids)
+	require.Equal(t, []string{dhcp + " with properties"}, clouddrivertest.Lists(t))
+}
+
+// A dependent the driver says AWS deletes only with the resource being deleted, as a VPC's main route
+// table, is left for AWS and named in no failure; one the driver could not read is named as such.
+func TestADependentThatGoesOnlyWithItsParentIsNoCause(t *testing.T) {
+	const vpc, rt = "AWS::EC2::VPC", "AWS::EC2::RouteTable"
+	v := "aws/" + vpc + "/us-east-1/vpc-1/refused"
+	main, unread := "aws/"+rt+"/us-east-1/rtb-main", "aws/"+rt+"/us-east-1/rtb-unread"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: v, Type: vpc, Scope: "us-east-1", Tags: map[string]string{"Name": "doomed"}, Deletable: true},
+		{ID: main, Type: rt, Scope: "us-east-1", NotDeletableReason: "it is its VPC's main route table, which AWS deletes only with the VPC", References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
+		{ID: unread, Type: rt, Scope: "us-east-1", NotDeletableReason: "the driver could not read it", ReadError: &clouddriver.Error{Kind: "accessDenied", Message: "denied"}, References: []clouddriver.Reference{{ID: v, Property: "VpcId"}}},
+	}, NewEC2VPC(), vpc, NameFromTag("Name"), AlsoDelete(rt))
+	results, err := r.Nuke(context.Background(), listAll(t, r))
+	require.NoError(t, err)
+	require.NotContains(t, results[0].Error.Error(), main)
+	require.ErrorContains(t, results[0].Error, unread+" was not deleted: the cloud driver could not read it: accessDenied: denied")
+}
+
+// A hosted zone's delete leaves the NS and SOA records at its apex, which Route 53 deletes with it,
+// and names neither in a failure, and deletes its other records first.
+func TestAZonesDeleteLeavesItsApexRecords(t *testing.T) {
+	const zone, record = "AWS::Route53::HostedZone", "AWS::Route53::RecordSet"
+	z := "aws/" + zone + "/global/Z1/refused"
+	rec := func(name, typ string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + record + "/global/" + name + "-" + typ, Type: record, Scope: "global", Deletable: typ != "SOA",
+			Properties: json.RawMessage(`{"HostedZoneId":"Z1","Name":"` + name + `","Type":"` + typ + `"}`)}
+	}
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: z, Type: zone, Scope: "global", Name: "example.com.", Deletable: true, Properties: json.RawMessage(`{"Id":"Z1","Name":"example.com."}`)},
+		rec("example.com.", "NS"), rec("example.com.", "SOA"), rec("www.example.com.", "A"), rec("sub.example.com.", "NS"),
+	}, NewRoute53HostedZone(), zone, Global(), AlsoDeleteMatching(record, "HostedZoneId", "Id", ZoneApexNS))
+	results, err := r.Nuke(context.Background(), listAll(t, r))
+	require.NoError(t, err)
+	require.NotContains(t, results[0].Error.Error(), "SOA")
+	require.Equal(t, []string{rec("www.example.com.", "A").ID, rec("sub.example.com.", "NS").ID}, clouddrivertest.Deleted(t))
+}
+
+// A round lists each type its deletes read once, with properties when any of them reads those, even
+// when one reads them and another does not.
+func TestARoundListsEachTypeOnceForEveryPass(t *testing.T) {
+	const snapshot, image = "AWS::EC2::Snapshot", "AWS::EC2::Image"
+	s := "aws/" + snapshot + "/us-east-1/snap-1"
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: s, Type: snapshot, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"SnapshotId":"snap-1"}`)},
+		{ID: "aws/" + image + "/us-east-1/ami-1", Type: image, Scope: "us-east-1", Deletable: true, References: []clouddriver.Reference{{ID: s, Property: "BlockDeviceMappings.Ebs.SnapshotId"}}},
+		{ID: "aws/" + image + "/us-east-1/ami-2", Type: image, Scope: "us-east-1", Deletable: true, Properties: json.RawMessage(`{"BlockDeviceMappings":[{"Ebs":{"SnapshotId":"snap-1"}}]}`)},
+	}, NewSnapshots(), snapshot, NoName(), AlsoDelete(image), AlsoDeleteMatching(image, "BlockDeviceMappings.Ebs.SnapshotId", "SnapshotId"))
+	_, err := r.Nuke(context.Background(), listAll(t, r))
+	require.NoError(t, err)
+	require.Equal(t, []string{snapshot + " with properties", image + " with properties"}, clouddrivertest.Lists(t))
 }
 
 // A delete that fails after what goes with it first failed names why: a dependent the driver refused

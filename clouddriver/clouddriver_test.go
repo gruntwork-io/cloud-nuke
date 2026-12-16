@@ -147,7 +147,7 @@ func TestADependencyOnGoogleCloudIsAnError(t *testing.T) {
 		t.Setenv(cloudEnv, cloud)
 		c, err := Open(context.Background(), useDriver(t, "answer"), t.Name()+"/"+cloud)
 		require.NoError(t, err)
-		results, err := c.Delete(context.Background(), []Resource{{ID: "driver/net/refused"}}, false)
+		results, err := c.Delete(context.Background(), []Resource{{ID: "driver/net/refused"}}, DeleteOptions{})
 		require.NoError(t, err)
 		require.Len(t, results, 1)
 		require.Equal(t, warns, util.IsWarningError(results[0].Error), cloud)
@@ -244,11 +244,11 @@ func TestADriverThatExitsSaysWhy(t *testing.T) {
 func TestACallToADriverThatExitsSaysWhy(t *testing.T) {
 	c, err := openWithin(t, context.Background(), useDriver(t, "crash-later"), t.Name())
 	require.NoError(t, err)
-	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, false)
+	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, DeleteOptions{})
 	require.ErrorContains(t, err, "exit status 3")
 	require.ErrorContains(t, err, "log-25")
 	// So does a call made after.
-	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, false)
+	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, DeleteOptions{})
 	require.ErrorContains(t, err, "exit status 3")
 }
 
@@ -289,7 +289,7 @@ func TestCloseStopsTheDriver(t *testing.T) {
 	c, err := Open(context.Background(), path, t.Name())
 	require.NoError(t, err)
 	require.NoError(t, c.Close())
-	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, false)
+	_, err = c.Delete(context.Background(), []Resource{{ID: "driver/a"}}, DeleteOptions{})
 	require.ErrorIs(t, err, errClosed)
 	again, err := Open(context.Background(), path, t.Name())
 	require.NoError(t, err)
@@ -397,7 +397,7 @@ func TestARequestCancelledWhileWaitingToWriteIsNotSent(t *testing.T) {
 	d.writing.Lock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := d.Delete(ctx, []Resource{{ID: "aws/AWS::EC2::VPC/us-east-1/vpc-0abc"}}, false)
+		_, err := d.Delete(ctx, []Resource{{ID: "aws/AWS::EC2::VPC/us-east-1/vpc-0abc"}}, DeleteOptions{})
 		done <- err
 	}()
 	cancel()
