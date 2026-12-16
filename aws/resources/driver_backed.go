@@ -94,8 +94,10 @@ type driverOptions struct {
 	keep []func(clouddriver.Resource) bool
 	// namesFrom, when set, names a resource by the resources of another type that name it.
 	namesFrom *namesFrom
-	// noCreated dates a resource by timeProp alone, never by the creation time the driver reports.
+	// noCreated dates a resource by timeProp alone, never by the creation time the driver reports;
+	// timeSince names the first driver release that reports timeProp.
 	noCreated bool
+	timeSince string
 	// refuse holds the rules by which a delete fails a resource without sending it to the driver.
 	refuse []refusal
 }
@@ -855,6 +857,9 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			defaultVPCs := lazily(func() (map[string]bool, error) { return defaultVPCsIn(ctx, d, scope.Region) })
 			names := lazily(func() (map[string][]string, error) { return o.referrerNames(ctx, d, scope.Region) })
 			var kept []keptResource
+			// timed says whether the driver reported o.timeProp for any of untimedCount resources, which
+			// it must for a type that ages by that alone.
+			timed, untimedCount := false, 0
 			for _, one := range found {
 				ident := one.NativeID
 				// No filter can judge a resource whose name and tags are unknown, and the driver
@@ -955,6 +960,10 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					ident = o.joined(one)
 				}
 				at := o.dated(one)
+				if o.noCreated && o.timeProp != "" {
+					timed = timed || at != nil
+					untimedCount++
+				}
 				if at == nil && o.firstSeen {
 					// A resource the config leaves out by name or tag is never changed by the run, as on
 					// cloud-nuke's own code.
@@ -978,6 +987,9 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					continue
 				}
 				kept = append(kept, keptResource{one, ident})
+			}
+			if !timed && untimedCount > 0 && o.timeSince != "" && cfg.HasTimeFilter() {
+				o.sayUntimed(d, r.ResourceName(), scope.Region, untimedCount)
 			}
 			if o.cascade != nil && len(kept) > 0 {
 				kept = o.withoutKeptCascades(ctx, d, scope.Region, kept, cascadeSection, selected(ctx, o.cascade.resourceType))
@@ -2120,8 +2132,30 @@ func FirstSeenAgeFromNextRunWhenTimed() DriverBackedOption {
 // IgnoreCreationTime dates a resource by TimeFromProperty's property alone, and leaves one with no
 // time there undated, as cloud-nuke's own code dates an EC2 instance by its LaunchTime and never by
 // when it was made, which may be earlier: a time filter then leaves it out rather than judge it by a
-// time cloud-nuke's own code never reads.
-func IgnoreCreationTime() DriverBackedOption { return func(o *driverOptions) { o.noCreated = true } }
+// time cloud-nuke's own code never reads. since names the first driver release that reports the
+// property, which a run with a time filter names, once, when the driver reports it for none of the
+// type's resources it lists in a region.
+func IgnoreCreationTime(since string) DriverBackedOption {
+	return func(o *driverOptions) { o.noCreated, o.timeSince = true, since }
+}
+
+// untimed holds the name of each type whose resources a run with a time filter found no time for and
+// said so, so the run says it once.
+var untimed sync.Map
+
+// sayUntimed tells a person, once a run for resourceType, that the driver d reported no time at
+// o.timeProp for any of the n resources of the type it listed in region, so a time filter leaves them
+// alone, and which driver release reports it.
+func (o driverOptions) sayUntimed(d *clouddriver.Client, resourceType, region string, n int) {
+	if _, said := untimed.LoadOrStore(resourceType, true); said {
+		return
+	}
+	driver := "The cloud driver"
+	if v := d.Version(); v != "" {
+		driver += " " + v
+	}
+	logging.Warnf("%s reported no %s for any of the %d %s resources it listed in %s, so a time filter leaves them alone. Driver releases from %s on report it.", driver, o.timeProp, n, resourceType, region, o.timeSince)
+}
 
 // ListedDriverTypes are the driver types a type registered with driverType and opts lists and
 // deletes as its own: driverType, then each type AlsoList names.

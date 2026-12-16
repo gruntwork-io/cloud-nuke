@@ -136,8 +136,10 @@ type Client struct {
 
 	// key is the client's entry in open.
 	key string
-	// maxParallel is how many cloud calls configure said the driver makes at once.
+	// maxParallel is how many cloud calls configure said the driver makes at once, and version the
+	// driver's version, as configure said it, for logs.
 	maxParallel int
+	version     string
 	// proc is the driver's process, and exited is closed once it has exited and exit says how. Both are
 	// nil for a client with no process.
 	proc   *os.Process
@@ -312,7 +314,8 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 	handshake, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 	var configured struct {
-		MaxParallel int `json:"maxParallel"`
+		MaxParallel   int    `json:"maxParallel"`
+		DriverVersion string `json:"driverVersion"`
 	}
 	if err := d.call(handshake, "configure", params, &configured); err != nil {
 		d.stop(refusedStopTimeout)
@@ -333,7 +336,7 @@ func dial(ctx context.Context, path, target string, levels []string) (*Client, b
 		}
 		return nil, stalled || lasting(err), err
 	}
-	d.maxParallel = configured.MaxParallel
+	d.maxParallel, d.version = configured.MaxParallel, configured.DriverVersion
 	return d, false, nil
 }
 
@@ -708,6 +711,10 @@ func (d *Client) forget(id int) {
 	delete(d.items, id)
 	delete(d.garbled, id)
 }
+
+// Version is the driver's version, such as 0.1.0, as its configure said it, or "" when it said none.
+// The protocol has it only for logs and bug reports: what a driver can do is never read from it.
+func (d *Client) Version() string { return d.version }
 
 // TypeOf is the type of the resource with the driver ID id, as a list or a get through d returned it,
 // such as AWS::EC2::VPC. The protocol keeps IDs opaque, so a caller reads a type here rather than from

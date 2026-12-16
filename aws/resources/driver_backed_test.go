@@ -1519,7 +1519,7 @@ func TestIgnoreCreationTimeDatesOnlyByTheProperty(t *testing.T) {
 	}
 	cutoff := time.Now().Add(-time.Hour)
 	olderThanAnHour := config.Config{EC2: config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}}
-	r := driverBacked(t, fixtures, NewEC2Instances(), typ, TimeFromProperty("LaunchTime"), IgnoreCreationTime())
+	r := driverBacked(t, fixtures, NewEC2Instances(), typ, TimeFromProperty("LaunchTime"), IgnoreCreationTime("v1.2.3"))
 	ids, err := r.GetAndSetIdentifiers(context.Background(), olderThanAnHour)
 	require.NoError(t, err)
 	require.Equal(t, []string{"i-old"}, ids)
@@ -1530,6 +1530,42 @@ func TestIgnoreCreationTimeDatesOnlyByTheProperty(t *testing.T) {
 	ids, err = r.GetAndSetIdentifiers(context.Background(), olderThanAnHour)
 	require.NoError(t, err)
 	require.Equal(t, []string{"i-old", "i-unknown"}, ids)
+}
+
+// A run with a time filter on a type IgnoreCreationTime dates says once, naming the driver's version,
+// when the driver reported the property for none of the type's resources, since a driver release
+// older than the one IgnoreCreationTime names reports none, and the filter then leaves every
+// resource alone. One that reports it for some of them says nothing, and so does a run with no time
+// filter.
+func TestADriverThatReportsNoTimeForATypeIsToldOnce(t *testing.T) {
+	const typ = "AWS::EC2::Instance"
+	clouddrivertest.UseDriverVersion(t, "0.1.0-alpha.11")
+	untimed.Delete("ec2")
+	t.Cleanup(func() { untimed.Delete("ec2") })
+	instance := func(id, props string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + typ + "/us-east-1/" + id, Type: typ, Scope: "us-east-1", Deletable: true, Tags: map[string]string{}, Properties: json.RawMessage(props)}
+	}
+	var said bytes.Buffer
+	previous := pterm.Warning.Writer
+	pterm.Warning.Writer = &said
+	t.Cleanup(func() { pterm.Warning.Writer = previous })
+	cutoff := time.Now().Add(-time.Hour)
+	timed := config.Config{EC2: config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}}
+	list := func(cfg config.Config, fixtures ...clouddriver.Resource) {
+		r := driverBacked(t, fixtures, NewEC2Instances(), typ, TimeFromProperty("LaunchTime"), IgnoreCreationTime("v0.1.0-alpha.12"))
+		_, err := r.GetAndSetIdentifiers(context.Background(), cfg)
+		require.NoError(t, err)
+	}
+
+	list(config.Config{}, instance("i-1", `{}`))
+	list(timed, instance("i-1", `{}`), instance("i-2", `{"LaunchTime":"2020-01-02T03:04:05Z"}`))
+	require.Empty(t, said.String(), "a driver that reports it for some, or a run with no time filter, says nothing")
+
+	list(timed, instance("i-1", `{}`), instance("i-2", `{}`))
+	list(timed, instance("i-3", `{}`))
+	require.Equal(t, 1, strings.Count(said.String(), "reported no LaunchTime"), said.String())
+	require.Contains(t, said.String(), "The cloud driver 0.1.0-alpha.11 reported no LaunchTime for any of the 2 ec2 resources it listed in us-east-1")
+	require.Contains(t, said.String(), "v0.1.0-alpha.12")
 }
 
 // RefuseWhenSet reads each resource again as its delete starts and fails, without sending it to the

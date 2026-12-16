@@ -43,9 +43,18 @@ const (
 	timeoutsEnv = "CLOUDDRIVERTEST_TIMEOUTS"
 	// stoppedEnv names a file the stand-in appends a line to when its input closes.
 	stoppedEnv = "CLOUDDRIVERTEST_STOPPED"
-	// maxParallelEnv holds the maxParallel the stand-in's configure answers.
+	// maxParallelEnv holds the maxParallel the stand-in's configure answers, and versionEnv its
+	// driverVersion.
 	maxParallelEnv = "CLOUDDRIVERTEST_MAX_PARALLEL"
+	versionEnv     = "CLOUDDRIVERTEST_DRIVER_VERSION"
 )
+
+// UseDriverVersion has the stand-in Use started answer configure with driverVersion v. Without it, the
+// stand-in answers none.
+func UseDriverVersion(t *testing.T, v string) {
+	t.Helper()
+	t.Setenv(versionEnv, v)
+}
 
 // UseMaxParallel has the stand-in Use started answer configure with maxParallel n, as a driver that
 // makes n cloud calls at once. Without it, the stand-in answers the protocol's default, 8.
@@ -231,7 +240,7 @@ func serve(resources []clouddriver.Resource) {
 			if err != nil {
 				maxParallel = 8
 			}
-			answer(map[string]any{"cloud": os.Getenv(cloudEnv), "maxParallel": maxParallel})
+			answer(map[string]any{"cloud": os.Getenv(cloudEnv), "maxParallel": maxParallel, "driverVersion": os.Getenv(versionEnv)})
 		case "types":
 			var types []clouddriver.Type
 			_ = json.Unmarshal([]byte(os.Getenv(typesEnv)), &types)

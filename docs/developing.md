@@ -83,6 +83,7 @@ A failure keeps the error code AWS gave the driver, so it warns or fails as it d
 - A VPC's delete warns of each rejected, failed or expired peering connection with it, which AWS keeps for a while and lets no one delete, where cloud-nuke's own code passes over them.
 - An OpenSearch domain still being created is listed, since the driver reports no state for a domain, where cloud-nuke's own code lists only domains whose creation has finished.
 - An Elastic IP that `ec2`, `network-interface` or `security-group` would release before an instance goes is left when the run keeps it as `eip`: the run does not select `eip`, or the `ElasticIP` section's rules leave it out, its `cloud-nuke-excluded` tag among them. cloud-nuke's own code releases every address of the instance whatever the filters say. The instance goes all the same, as it does through cloud-nuke's own code when a release fails.
+- `ec2`'s time filters read an instance's `LaunchTime`, which the AWS driver reports from release v0.1.0-alpha.12. With an older driver, a time filter leaves every instance alone, and the run says so once.
 
 `CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
@@ -107,7 +108,7 @@ The options:
 | `DefaultsBy(flag, path, skipNormally)` | When `flag` finds `default_only` set, keeps only resources whose property at `path` is true; with `skipNormally`, any other run leaves those out. | `vpc` |
 | `DefaultsByVPC(flag, path...)` | When `flag` finds `default_only` set, keeps only resources that reference a default VPC, or, given `path`, that hold one's ID in the property at `path`, for a type whose VPC the driver does not count as a reference. | `nat-gateway`, `network-interface` |
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. | `secrets-manager` |
-| `IgnoreCreationTime()` | Has `TimeFromProperty` date a resource only by its property, so one with no time there has no age. | `ec2` |
+| `IgnoreCreationTime(since)` | Has `TimeFromProperty` date a resource only by its property, so one with no time there has no age. A run with a time filter says once when the driver reports the property for none of the type's resources in a region, naming `since`, the first driver release that reports it. | `ec2` |
 | `IdentifyByProperty(paths...)` | Reports a resource by these properties joined by `:`. The delete still uses the driver's ID. | `ec2-keypairs` |
 | `NoName()` | Has `names_regex` match an empty name. | `ebs-snapshot` |
 | `JoinedIdentity(sep, paths...)` | Reports a resource by these properties joined by `sep`, and has `names_regex` match the same. | `event-bridge-rule` |

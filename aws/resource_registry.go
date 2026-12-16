@@ -126,7 +126,7 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewDynamoDB(), "AWS::DynamoDB::Table", resources.LiftProtections()),
 		moved(resources.NewEBSVolumes(), "AWS::EC2::Volume", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "creating", "error")),
 		moved(resources.NewEBApplications(), "AWS::ElasticBeanstalk::Application", resources.AlsoDelete("AWS::ElasticBeanstalk::Environment")),
-		moved(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.TimeFromProperty("LaunchTime"), resources.IgnoreCreationTime(), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDeleteAs("AWS::EC2::EIP", resources.NewEIPAddresses(), eipOptions...)),
+		moved(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.TimeFromProperty("LaunchTime"), resources.IgnoreCreationTime("v0.1.0-alpha.12"), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDeleteAs("AWS::EC2::EIP", resources.NewEIPAddresses(), eipOptions...)),
 		moved(resources.NewEC2DedicatedHosts(), "AWS::EC2::Host", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "under-assessment", "permanent-failure"), resources.SkipWhenSet("Instances")),
 		moved(resources.NewEC2KeyPairs(), "AWS::EC2::KeyPair", resources.IdentifyByProperty("KeyPairId"), resources.SkipWhenCascadeKept("AWS::SSM::Parameter", "/ec2/keypair/", "KeyPairId", resources.NewSSMParameter(), "LastModifiedDate")),
 		moved(resources.NewEC2PlacementGroups(), "AWS::EC2::PlacementGroup", resources.FirstSeenAge()),
