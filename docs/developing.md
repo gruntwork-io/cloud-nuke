@@ -40,7 +40,9 @@ A cloud driver is a separate program that lists and deletes one cloud's resource
 CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
 ```
 
-A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently. [Adding or Moving a Type](#adding-or-moving-a-type) lists every option.
+A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently. [Adding or Moving a Type](#adding-or-moving-a-type) lists every option. The driver serves only the types cloud-nuke registers, and `--list-resource-types` shows the same types with a driver set as without one.
+
+A command starts the driver with only what it needs: reading, and updating to stamp a first-seen tag, for `inspect-aws`, `inspect-gcp` and a run with `--dry-run`, which may only read under `--exclude-first-seen`; and deleting and turning off protections too only for a run that deletes. The command stops the driver before it exits.
 
 A delete the driver says something still depends on warns, a throttled one pauses the run, and any other failure keeps AWS's error code, so a service control policy's deny warns or fails as it does through cloud-nuke's own code. Some results still differ:
 
@@ -77,6 +79,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 `CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
 - A location the driver cannot read is warned of and the others are listed, and the type fails only when the driver can read none of the locations `--region` keeps. cloud-nuke's own code does this only for Cloud Run services and Artifact Registry repositories, and fails the other types.
+- A location the driver cannot list the type in, such as one an organization policy forbids the project, or one where the type's API is off while another location was read, is warned of, and any resources there are left alone. A location where Google does not offer the type is not. cloud-nuke's own code lists every location in one call and never says which it missed.
+- With the Compute Engine API off, the driver cannot learn the project's regions and zones. `compute-instance` then fails as cloud-nuke's own code does when its API is off: a run skips it, and one whose `--resource-type` names it reports the error, with or without `--region`. A type whose own API lists its locations is still listed in each of them. A type whose API lists none is listed in the locations the driver knows of, and the run warns once that any elsewhere are left alone, whatever `--region` names.
 - A Cloud Run service already being deleted is left out.
 - A Compute Engine VM that a managed instance group owns is left out, where cloud-nuke's own code deletes it and the group makes it again.
 
@@ -84,9 +88,8 @@ A delete the driver says something still depends on warns, a throttled one pause
 
 Find the case that fits the type:
 
-1. The driver lists and deletes it, its resources carry tags, and cloud-nuke needs nothing special for it. Write no code: it is already a generic type. With the driver set, `aws --list-resource-types` shows it, named as [Generic Types](#generic-types) describes.
-2. It needs a stable cloud-nuke name, its own config section, or a rule, such as skipping a default, naming from a tag or deleting another resource first. Wrap a cloud-nuke resource in `resources.DriverBacked(resource, driverType, options...)` in [`aws/resource_registry.go`](../aws/resource_registry.go), with the options in the table below. To move a type cloud-nuke already has, that line is the only change. A type new to cloud-nuke also needs its file in `aws/resources/`, which gives its name, batch size, config section, and the list and delete that run without a driver, and a field in `config.Config` in `config/config.go`, added to `allResourceTypes` too. Its place in the registry sets when it is deleted. When no option covers a rule, add one to `aws/resources/driver_backed.go`, with a test against the stand-in driver in `driver_backed_test.go`.
-3. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry and add its driver type to `nativeDriverTypes` so no generic type takes it too. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only`.
+1. It needs a stable cloud-nuke name, its own config section, or a rule, such as skipping a default, naming from a tag or deleting another resource first. Wrap a cloud-nuke resource in `resources.DriverBacked(resource, driverType, options...)` in [`aws/resource_registry.go`](../aws/resource_registry.go), with the options in the table below. To move a type cloud-nuke already has, that line is the only change. A type new to cloud-nuke also needs its file in `aws/resources/`, which gives its name, batch size, config section, and the list and delete that run without a driver, and a field in `config.Config` in `config/config.go`, added to `allResourceTypes` too. Its place in the registry sets when it is deleted. When no option covers a rule, add one to `aws/resources/driver_backed.go`, with a test against the stand-in driver in `driver_backed_test.go`.
+2. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only`.
 
 The options:
 
@@ -145,7 +148,7 @@ To prove a move, in a sandbox account:
 
 Where the two differ, add the option that matches cloud-nuke's own code, or write the difference in the list of result differences above. A type that no run has deleted through the driver stays on cloud-nuke's own code. App Runner services and S3 Object Lambda access points are the exception: AWS has closed both to new customers, so no test resource can be made. Their lists were compared, and a delete of a missing one through the driver answered already gone, but no run has deleted one.
 
-A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_registry.go): wrap it in `resources.DriverBacked(resource, driverType, options...)` from `gcp/resources`, with these options, and take its driver type out of `nativeDriverTypes` there. To prove the move, compare `inspect-gcp --project-id my-project --resource-type cloud-run-service` with and without `CLOUD_NUKE_DRIVER_GCP`, as the steps above do for AWS.
+A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_registry.go): wrap it in `resources.DriverBacked(resource, driverType, options...)` from `gcp/resources`, with these options. To prove the move, compare `inspect-gcp --project-id my-project --resource-type cloud-run-service` with and without `CLOUD_NUKE_DRIVER_GCP`, as the steps above do for AWS.
 
 | GCP option | What it does | Example |
 |---|---|---|
@@ -158,35 +161,6 @@ A GCP type moves the same way in [`gcp/resource_registry.go`](../gcp/resource_re
 | `IgnoreLabels()` | Has the config's filters see no labels, so `cloud-nuke-excluded` leaves nothing out and an include tag rule takes nothing. | `gcs-bucket` |
 | `WarnProtected(path, noun, product)` | Warns once of the resources left out because their deletion protection, the boolean at `path`, is on. A list that reads no properties reads only those resources once more. | `compute-instance` |
 | `DeleteDeepestFirst(path)` | Deletes in rounds, one driver delete call each, the deepest first, where a resource's depth is how many resources of its type it reaches through the property at `path`, which names another by its name, after any prefix that ends in `:`. Warns when the run leaves out a resource that names one it deletes. The list reads each resource once more. | `cloud-sql-instance` |
-
-### Generic Types
-
-With a driver set, every other type the driver can both list and delete, and whose resources carry tags, becomes a cloud-nuke resource type of its own, built from the driver's `types` answer when the run starts. No code is written per type. `CLOUD_NUKE_DRIVER_GCP` does the same for a Google Cloud project, beside cloud-nuke's seven GCP types.
-
-```bash
-CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go aws --list-resource-types
-CLOUD_NUKE_DRIVER_GCP=/path/to/cloud-driver-gcp go run main.go gcp --list-resource-types --project-id my-project
-CLOUD_NUKE_DRIVER_GCP=/path/to/cloud-driver-gcp go run main.go inspect-gcp --project-id my-project --resource-type gcp-compute-disk
-```
-
-A generic type's name comes from the driver's type name:
-
-| Driver type | `--resource-type` | Config key |
-|---|---|---|
-| `AWS::EC2::ClientVpnEndpoint` | `ec2-client-vpn-endpoint` | `EC2ClientVpnEndpoint` |
-| `compute.googleapis.com/Disk` | `gcp-compute-disk` | `GcpComputeDisk` |
-
-A hyphen goes before each word of the name, except in a few AWS spellings that hold a one-letter word, which stay whole: `AWS::IoT::TopicRule` is `iot-topic-rule`, `FSx` is `fsx`, and `OAuth`, `IPv4`, `OTel` and `AuthZ` likewise. The config key keeps the driver's spelling, `IoTTopicRule`.
-
-Its config section has the fields every section has. `names_regex` matches the driver's name for a resource, or its identifier when the type has no name, and tag and time filters match the driver's tags and creation time. An AWS type whose resources report no creation time is aged by the `cloud-nuke-first-seen` tag, which the first run that sees a resource stamps through the driver's update, so `--older-than` can take the resource only on a later run. `--exclude-first-seen` turns the stamp off. A type with no update method, or whose tags are not in a `Tags` property, has no age, so a time filter leaves its resources out; Google Cloud types are not stamped. A resource the driver says cannot be deleted is left out; one it reports deletable that the cloud refuses, such as an AWS-owned SSM document, fails its delete.
-
-A type that lives in no region is listed once, in the global scope, and every other type in each region. Generic types run after cloud-nuke's own types in no set order, so a delete that fails because something still depends on the resource fails in that run, and succeeds on a later run once what depended on it is gone.
-
-A driver type gets no generic type when a cloud-nuke type already lists its resources as its own: by its driver type or `AlsoList`, through cloud-nuke's own code, listed in `nativeDriverTypes` in each cloud's registry, or under another driver type, listed in `listedUnder` in the AWS registry, such as the DB subnet groups RDS, DocumentDB and Neptune share. A type that a cloud-nuke type only deletes along with its own, such as a transit gateway's attachments, keeps its generic type, so one left on its own is still deleted. A type whose name or config key another type already has is left out with a warning.
-
-A driver type whose resources carry no tags, or no labels on Google Cloud, gets no generic type either: the `cloud-nuke-excluded` tag cannot protect such a resource, and many such types are parts of another resource, such as a route in a route table. Each of cloud-nuke's own types is reviewed by a person; generic types are not.
-
-The config file loads a section that no field of `config.Config` names when its key has the shape of a generic type's key: one that starts with `Gcp` is GCP's, one that starts with `Azure` is Azure's, and any other of letters and digits that starts with a capital is AWS's. A key of no such shape fails at load. Each cloud's run refuses a section of its own shape that none of its resource types reads, so a misspelled key still fails, and leaves a section of another cloud's shape to that cloud's run, so one file can hold the generic sections of both clouds. A `gcp` run with no driver refuses every such section, as before generic types, since one of AWS's shape may be a misspelled section of a GCP type, such as `GCSBuckets`; with the driver set, it leaves that section to the `aws` run.
 
 ## Formatting
 
