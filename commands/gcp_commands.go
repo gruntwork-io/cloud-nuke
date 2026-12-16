@@ -20,7 +20,7 @@ func gcpNuke(c *cli.Context) error {
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
-		return handleListGcpResourceTypes()
+		return handleListGcpResourceTypes(c)
 	}
 
 	// Parse and set log level
@@ -72,7 +72,7 @@ func gcpInspect(c *cli.Context) error {
 
 	// Handle the --list-resource-types flag
 	if c.Bool(FlagListResourceTypes) {
-		return handleListGcpResourceTypes()
+		return handleListGcpResourceTypes(c)
 	}
 
 	// Parse and set log level
@@ -186,9 +186,14 @@ func handleGetGcpResourcesWithFormat(c *cli.Context, configObj config.Config, qu
 	return accountResources, nil
 }
 
-// handleListGcpResourceTypes displays all available GCP resource types that can be targeted.
-func handleListGcpResourceTypes() error {
-	return printResourceTypes("GCP Resource Types", gcp.ListResourceTypes())
+// handleListGcpResourceTypes displays all available GCP resource types that can be targeted: with a
+// cloud driver, the generic types it gives the --project-id project too, which the command requires.
+func handleListGcpResourceTypes(c *cli.Context) error {
+	resourceTypes, err := gcp.ListResourceTypesIn(c.String(FlagProjectID))
+	if err != nil {
+		return err
+	}
+	return printResourceTypes("GCP Resource Types", resourceTypes)
 }
 
 // setupGcpReporting creates a collector and appropriate renderer for GCP operations.

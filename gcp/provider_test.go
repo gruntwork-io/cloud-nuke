@@ -3,6 +3,7 @@ package gcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/gruntwork-io/cloud-nuke/config"
@@ -74,4 +75,9 @@ func TestTheProviderKeepsADisabledApiFailureWhenTheUserNamedThatType(t *testing.
 
 	assert.True(t, p.SkipListError(disabled, "cloud-function", false))
 	assert.False(t, p.SkipListError(disabled, "gcs-bucket", p.explicitlyRequested("gcs-bucket")))
+
+	// A type listed through the cloud driver says so with its own error, which is read the same way.
+	off := fmt.Errorf("listing: %w", resources.APIDisabledError{DriverType: "storage.googleapis.com/Bucket"})
+	assert.True(t, p.SkipListError(off, "cloud-function", false))
+	assert.False(t, p.SkipListError(off, "gcs-bucket", p.explicitlyRequested("gcs-bucket")))
 }

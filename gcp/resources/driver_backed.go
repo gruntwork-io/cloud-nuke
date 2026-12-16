@@ -33,12 +33,32 @@ type driverOptions struct {
 	firstSeen bool
 	// parentProp is the property by which a resource names another of its type, which goes after it.
 	parentProp string
+	// noLabels has the config's filters see no labels, as for a type whose labels cloud-nuke's own code
+	// never reads.
+	noLabels bool
+	// protection is the deletion protection the list warns of, when the type has one.
+	protection *protection
+}
+
+// protection is a type's deletion protection: the property that is true when it is on, and the noun
+// and product a warning names.
+type protection struct {
+	path, noun, product string
 }
 
 // includeProperties reports whether a list must ask for each resource's properties, which an option
 // reads, at one more read per resource.
 func (o driverOptions) includeProperties() bool {
 	return o.timeProp != "" || o.locationProp != "" || o.parentProp != ""
+}
+
+// labelsOf is what the config's tag filters match for one: its labels, or nil, which the filters take
+// for a resource without labels, under IgnoreLabels.
+func (o driverOptions) labelsOf(one clouddriver.Resource) map[string]string {
+	if o.noLabels {
+		return nil
+	}
+	return one.Tags
 }
 
 // nameOf is what the config's names_regex matches for one: the short name the driver reports, unless
@@ -104,8 +124,9 @@ func IdentifyByName() DriverBackedOption {
 
 // LocationFromProperty has --region match the location at path in each resource's properties, in any
 // case, rather than the driver's scope, as cloud-nuke's own code matches a bucket's location, such as
-// US-CENTRAL1, where the driver puts every bucket in global. A scope the driver could not read then
-// fails the type whatever --region names. The list reads each resource once more.
+// US-CENTRAL1, where the driver puts every bucket in global. Every scope then may hold a resource the
+// run takes, whatever --region names, so each one the driver could not read is warned of. The list
+// reads each resource once more.
 func LocationFromProperty(path string) DriverBackedOption {
 	return func(o *driverOptions) { o.locationProp = path }
 }
@@ -147,6 +168,67 @@ func firstSeen(ctx context.Context, d *clouddriver.Client, one clouddriver.Resou
 		return nil, fmt.Errorf("the cloud driver could not stamp its first-seen label: %w", err)
 	}
 	return &now, nil
+}
+
+// IgnoreLabels has the config's filters match no labels, cloud-nuke-excluded among them, as
+// cloud-nuke's own code matches a Cloud Storage bucket or a Cloud Function: an exclusion label leaves
+// nothing out, and an include tag rule takes nothing.
+func IgnoreLabels() DriverBackedOption {
+	return func(o *driverOptions) { o.noLabels = true }
+}
+
+// WarnProtected warns once, as cloud-nuke's own code does, of how many of the resources the run leaves
+// out because the driver says they cannot be deleted have their deletion protection on: the boolean
+// property at path, which product refuses to delete through. noun names the resources, as compute
+// instances. A list that does not ask for properties reads only those resources once more.
+func WarnProtected(path, noun, product string) DriverBackedOption {
+	return func(o *driverOptions) { o.protection = &protection{path: path, noun: noun, product: product} }
+}
+
+// warnProtected warns of the resources of notDeletable whose deletion protection is on, as
+// WarnProtected says, reading them again when the list left out their properties.
+func (o driverOptions) warnProtected(ctx context.Context, d *clouddriver.Client, notDeletable []clouddriver.Resource) {
+	p := o.protection
+	// A resource the driver could not read was warned of already.
+	notDeletable = slices.DeleteFunc(notDeletable, func(one clouddriver.Resource) bool { return one.ReadError != nil })
+	if p == nil || len(notDeletable) == 0 {
+		return
+	}
+	if !o.includeProperties() {
+		read, err := withProperties(ctx, d, notDeletable)
+		if err != nil {
+			logging.Warnf("Leaving %d %s alone: the cloud driver says they cannot be deleted, and could not say why: %v", len(notDeletable), p.noun, err)
+			return
+		}
+		notDeletable = read
+	}
+	protected := 0
+	for _, one := range notDeletable {
+		if on, _ := one.Property(p.path).(bool); on {
+			protected++
+		}
+	}
+	if protected > 0 {
+		logging.Warnf("Leaving %d %s alone: they carry deletion protection, which %s refuses to delete through.", protected, p.noun, p.product)
+	}
+}
+
+// withProperties reads ones again with their properties, at most 100 to a get, as the driver takes.
+// One deleted since the list is left out.
+func withProperties(ctx context.Context, d *clouddriver.Client, ones []clouddriver.Resource) ([]clouddriver.Resource, error) {
+	var read []clouddriver.Resource
+	for batch := range slices.Chunk(ones, 100) {
+		ids := make([]string, len(batch))
+		for i, one := range batch {
+			ids[i] = one.ID
+		}
+		got, _, err := d.Get(ctx, ids, true)
+		if err != nil {
+			return nil, err
+		}
+		read = append(read, got...)
+	}
+	return read, nil
 }
 
 // DeleteDeepestFirst deletes the resources a run takes in rounds, one driver delete call each, the
@@ -228,7 +310,8 @@ func inRounds(nuke resource.NukerFunc[*clouddriver.Client], depth func(ident str
 // projects/p/locations/l/services/s, and the config's filters match the short name, creation time and
 // labels the driver reports, unless an option says otherwise. --region keeps the resources in the
 // locations it names, and a type with no location still refuses it. A resource the driver could not
-// read, or says cannot be deleted, is left out.
+// read, or says cannot be deleted, is left out, and a location it could not read is left with a
+// warning.
 func DriverBacked(r GcpResource, driverType string, opts ...DriverBackedOption) GcpResource {
 	if clouddriver.Path("gcp") == "" {
 		return r

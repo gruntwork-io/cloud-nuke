@@ -34,7 +34,7 @@ func GetAllResources(ctx context.Context, query *Query, configObj config.Config,
 	if err != nil {
 		return nil, err
 	}
-	if err := configObj.CheckSections(clouddriver.ConfigKeys(generic)); err != nil {
+	if err := checkSections(configObj, generic); err != nil {
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, util.ExcludeFirstSeenTagKey, query.ExcludeFirstSeen)
@@ -53,6 +53,18 @@ func GetAllResources(ctx context.Context, query *Query, configObj config.Config,
 	}
 
 	return projectResourcesFrom(found)
+}
+
+// checkSections fails when the config has a section no field names that a GCP run could have meant:
+// with a driver, one shaped as a GCP generic type's key that none of generic has, leaving the others
+// to the AWS run; with none, any, as before generic types, since one of AWS's shape may be a misspelled
+// section of a GCP type of cloud-nuke's own, such as GCSBucket.
+func checkSections(configObj config.Config, generic []clouddriver.Type) error {
+	clouds := []string{"gcp"}
+	if clouddriver.Path("gcp") == "" {
+		clouds = []string{"aws", "gcp", "azure"}
+	}
+	return configObj.CheckCloudSections(clouds, clouddriver.ConfigKeys(generic))
 }
 
 // NukeProjectResources nukes everything a scan found in the project.
@@ -118,6 +130,26 @@ func ListResourceTypes() []string {
 	}
 	slices.Sort(resourceTypes)
 	return resourceTypes
+}
+
+// ListResourceTypesIn returns, sorted, the resource types a run in projectID takes: ListResourceTypes,
+// and, when CLOUD_NUKE_DRIVER_GCP names a cloud driver, the generic types it gives the project, which
+// it describes only for a project.
+func ListResourceTypesIn(projectID string) ([]string, error) {
+	resourceTypes := ListResourceTypes()
+	if projectID == "" {
+		return resourceTypes, nil
+	}
+	generic, err := genericTypes(projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range generic {
+		name, _ := t.Names()
+		resourceTypes = append(resourceTypes, name)
+	}
+	slices.Sort(resourceTypes)
+	return resourceTypes, nil
 }
 
 // containsFold reports whether the list holds the target, ignoring case, since

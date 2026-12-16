@@ -484,3 +484,29 @@ func expectOf(r Resource) map[string]any {
 // unreadStatus says whether a list's scope status means the scope was not read: unknown, or a status
 // this client does not know, which the protocol says to read as unknown.
 func unreadStatus(status string) bool { return status != "ok" && status != "disabled" }
+
+// ListEveryScope lists typ as List does, but returns how the list went in every scope, ok and disabled
+// ones among them, and logs nothing about them, for a caller that judges each scope against what its
+// run asks for.
+func (d *Client) ListEveryScope(ctx context.Context, typ string, scopes any, includeProperties bool) ([]Resource, []Scope, error) {
+	var result struct {
+		Scopes []Scope `json:"scopes"`
+	}
+	params := map[string]any{"type": typ, "scopes": scopes}
+	if includeProperties {
+		params["includeProperties"] = true
+	}
+	id, err := d.request(ctx, "list", params, &result)
+	d.mu.Lock()
+	found := d.items[id]
+	delete(d.items, id)
+	d.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	return found, result.Scopes, nil
+}
+
+// Unread reports whether sc is a scope the list could not finish, which may hold resources it did
+// not send.
+func (sc Scope) Unread() bool { return unreadStatus(sc.Status) }

@@ -181,6 +181,34 @@ func TestConfig_UnknownField(t *testing.T) {
 	require.Equal(t, ".*", c.Section("BogusKey").IncludeRule.NamesRegExp[0].RE.String())
 }
 
+// A key no cloud's generic types can have is misspelled whichever cloud runs, so it fails at load, as
+// every unknown key did before generic types.
+func TestConfig_AKeyOfNoCloudsShapeFailsAtLoad(t *testing.T) {
+	for _, key := range []string{"s3", "bogus_key", "Compute-Instance"} {
+		tmpFile := filepath.Join(t.TempDir(), "shapeless.yaml")
+		require.NoError(t, os.WriteFile(tmpFile, []byte("S3: {}\n"+key+": {}\n"), 0644))
+		_, err := GetConfig(tmpFile)
+		require.ErrorContains(t, err, key)
+	}
+}
+
+// Each cloud's run refuses only an unknown section of its own shape, so one file holds both clouds'
+// generic sections, and an Azure run reads neither.
+func TestConfig_EachCloudChecksOnlyItsOwnSections(t *testing.T) {
+	c := Config{Generic: map[string]*ResourceType{"EC2ClientVpnEndpoint": {}, "GcpComputeDisk": {}}}
+	require.NoError(t, c.CheckSections([]string{"EC2ClientVpnEndpoint"}))
+	require.NoError(t, c.CheckCloudSections([]string{"gcp"}, []string{"GcpComputeDisk"}))
+	require.NoError(t, c.CheckCloudSections([]string{"azure"}, nil))
+
+	err := c.CheckSections(nil)
+	require.ErrorContains(t, err, "EC2ClientVpnEndpoint")
+	require.NotContains(t, err.Error(), "GcpComputeDisk")
+	err = c.CheckCloudSections([]string{"gcp"}, nil)
+	require.ErrorContains(t, err, "GcpComputeDisk")
+	require.NotContains(t, err.Error(), "EC2ClientVpnEndpoint")
+	require.ErrorContains(t, Config{Generic: map[string]*ResourceType{"AzureResourceGrop": {}}}.CheckCloudSections([]string{"azure"}, nil), "AzureResourceGrop")
+}
+
 // A generic section still holds only the fields any section has, so a misspelled field fails at load.
 func TestConfig_GenericSectionFieldsAreStrict(t *testing.T) {
 	tmpFile := filepath.Join(t.TempDir(), "typo.yaml")

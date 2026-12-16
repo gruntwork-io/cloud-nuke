@@ -57,3 +57,23 @@ func TestAMovedGCPTypeListsAndDeletesThroughTheDriver(t *testing.T) {
 	assert.Equal(t, []string{"sqladmin.googleapis.com/Instance"}, covers["cloud-sql-instance"])
 	assert.Empty(t, nativeDriverTypes, "every GCP type lists and deletes through the driver")
 }
+
+// --list-resource-types shows the generic types the driver gives the project beside cloud-nuke's own,
+// and only cloud-nuke's own without a driver.
+func TestListResourceTypesInAProjectHasItsGenericTypes(t *testing.T) {
+	t.Setenv(clouddriver.EnvVar("gcp"), "")
+	own, err := ListResourceTypesIn("list-test")
+	require.NoError(t, err)
+	require.Equal(t, ListResourceTypes(), own)
+
+	clouddrivertest.Use(t, "gcp", nil)
+	clouddrivertest.UseTypes(t, []clouddriver.Type{
+		{Type: "compute.googleapis.com/Disk", Methods: []string{"list", "delete"}, ScopeKinds: []string{"zone"}, Taggable: true},
+	})
+	withGeneric, err := ListResourceTypesIn("list-test")
+	require.NoError(t, err)
+	require.Contains(t, withGeneric, "gcp-compute-disk")
+	require.Subset(t, withGeneric, own)
+	require.Len(t, withGeneric, len(own)+1)
+	require.IsNonDecreasing(t, withGeneric)
+}
