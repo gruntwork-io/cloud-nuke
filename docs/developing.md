@@ -106,17 +106,21 @@ The options:
 | `SkipWhenReferencedBy(type)` | Leaves out a resource that a resource of `type` in the same region references. | `network-firewall-policy` |
 | `FirstSeenAge()` | Dates a resource the driver reports no creation time for by its `cloud-nuke-first-seen` tag, which the first run that sees it stamps through the driver. | `sns-topic` |
 | `FirstSeenAgeFromNextRun()` | Dates as `FirstSeenAge` does, and leaves a resource out of the run that stamps it. | `ecs-cluster` |
+| `FirstSeenAgeOnly()` | Dates as `FirstSeenAge` does, even a resource the driver reports a creation time for. | `ec2-endpoint` |
 | `NameFromProperty(path)` | Has `names_regex` match the property at `path`. | `sqs` |
 | `NameFromPropertyWithout(path, prefix)` | Has `names_regex` match the property at `path` without `prefix`. | `oidc-provider` |
 | `OnlyWhen(path, values...)` | Lists a resource only when its property at `path` is one of `values`. | `grafana` |
 | `SkipWhen(path, values...)` | Leaves out a resource whose property at `path` is one of `values`. | `rds-cluster-snapshot` |
 | `SkipWhenTagged(key, value)` | Leaves out a resource whose tag `key` is `value`. | `ami` |
-| `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted, or that references, or is named by, one of another such type it deletes. A failure there is logged and the delete goes on. | `ec2` |
-| `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`. | `security-group` |
-| `AlsoDeleteMatching(type, theirs, ours, spare...)` | First deletes, through the driver, each resource of `type` in the region whose property at `theirs` holds a value one being deleted holds at `ours`, unless a `spare` function finds it. Either path may pass through lists. A failure there is logged and the delete goes on. | `ebs-snapshot` |
-| `ThenDelete(type, theirs, ours)` | After the delete, deletes through the driver each resource of `type` in the region whose property at `theirs` holds a value a deleted resource held at `ours`, unless a resource of this type still holds it. A failure there is logged. | `ami` |
-| `AlsoUnset(property, ours, via...)` | First removes the top-level `property` from each resource that one being deleted names in one of `via`, where it holds that one's value at `ours`. A failure there is logged and the delete goes on. | `iam-policy` |
-| `AlsoDeleteAllOf(type)` | First deletes, through the driver, every resource of `type` in the region, for a type whose resources do not reference the one being deleted. A failure there is logged and the delete goes on. | `macie-member` |
+| `SkipWhenTagKey(key)` | Leaves out a resource that carries the tag `key`, whatever its value. | `ebs-snapshot` |
+| `TagsFromParent(type, path)` | Gives a resource the tags of the resource of `type` it names at `path`, by a reference or by that resource's identifier or name, under its own. One whose parent the driver did not list or could not read is left out. | `lambda-layer` |
+| `AlsoDelete(type)` | First deletes, through the driver, each resource of `type` in the region that references one being deleted, or that references, or is named by, one of another such type it deletes. A failure there is logged and the delete goes on, and a delete that then fails names it. | `ec2` |
+| `AlsoDeleteNamedBy(type, properties...)` | Does what `AlsoDelete` does, but only for a resource that names one being deleted in one of `properties`, other than one that also names it otherwise, as a group's own rule whose source is the group. | `security-group` |
+| `DeepestFirst(type, path)` | Has `AlsoDelete` delete the resources of `type` by the number at `path`, the highest first, each in calls of its own. | `ipam` |
+| `AlsoDeleteMatching(type, theirs, ours, spare...)` | First deletes, through the driver, each resource of `type` in the region whose property at `theirs` holds a value one being deleted holds at `ours`, unless a `spare` function finds it. Either path may pass through lists. A failure there is logged and the delete goes on, and a delete that then fails names it. | `ebs-snapshot` |
+| `ThenDelete(type, theirs, ours)` | After the delete, deletes through the driver each resource of `type` in the region whose property at `theirs` holds a value a deleted resource held at `ours`, unless a resource of this type still holds it, or the driver could not read one. A failure there is logged. | `ami` |
+| `AlsoUnset(property, ours, types...)` | First removes the top-level `property` from each resource of `types` in the region that holds there a value one being deleted holds at `ours`. A failure there is logged and the delete goes on, and a delete that then fails names it. | `iam-policy` |
+| `AlsoDeleteAllOf(type)` | First deletes, through the driver, every resource of `type` in the region, for a type whose resources do not reference the one being deleted. A failure there is logged and the delete goes on, and a delete that then fails names it. | `macie-member` |
 | `LiftProtections()` | Has the delete first turn off the protections the driver can lift. | `dynamodb` |
 | `Global()` | Lists the type once, in the global scope, rather than in each region. | `route53-cidr-collection` |
 | `IdentifyByName()` | Reports a resource by its name. The delete still uses the driver's ID. | `cloudformation-stack` |

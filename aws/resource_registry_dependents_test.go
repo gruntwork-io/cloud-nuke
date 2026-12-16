@@ -318,15 +318,17 @@ func TestAnIAMUsersDeleteTakesItsVirtualMFADevicesFirst(t *testing.T) {
 }
 
 // An IAM policy's delete first removes it as the permissions boundary of each role and user it
-// bounds, as cloud-nuke's own code does, since the driver refuses a policy that is one. A role the
-// policy is only attached to keeps its own boundary, and the driver's delete detaches the policy.
+// bounds, as cloud-nuke's own code does, since the driver refuses a policy that is one. The driver
+// counts neither a boundary nor a user the policy is attached to as a reference, so the boundary is
+// found by its value. A role the policy is only attached to keeps its own boundary, and the driver's
+// delete detaches the policy.
 func TestAnIAMPolicysDeleteRemovesItAsAPermissionsBoundaryFirst(t *testing.T) {
 	const policy, role, user = "AWS::IAM::ManagedPolicy", "AWS::IAM::Role", "AWS::IAM::User"
 	arn := "arn:aws:iam::111122223333:policy/boundary"
 	p := "aws/" + policy + "/global/" + arn
 	bounded, attached, bob := "aws/"+role+"/global/bounded", "aws/"+role+"/global/attached", "aws/"+user+"/global/bob"
 	r := registered(t, "iam-policy", []clouddriver.Resource{
-		{ID: p, Type: policy, Scope: "global", Name: "boundary", Deletable: true, References: refs(bounded, "Roles", attached, "Roles", bob, "Users"),
+		{ID: p, Type: policy, Scope: "global", Name: "boundary", Deletable: true, References: refs(attached, "Roles"),
 			Properties: props(map[string]any{"PolicyArn": arn})},
 		{ID: bounded, Type: role, Scope: "global", UID: "AROA1", Deletable: true, Properties: props(map[string]any{"RoleName": "bounded", "PermissionsBoundary": arn})},
 		{ID: attached, Type: role, Scope: "global", UID: "AROA2", Deletable: true, Properties: props(map[string]any{"RoleName": "attached", "PermissionsBoundary": "arn:aws:iam::111122223333:policy/other"})},
@@ -370,4 +372,26 @@ func TestAVPCsDeleteTakesItsVPNGateway(t *testing.T) {
 	})
 	nukeAll(t, r, "vpc-1")
 	require.Equal(t, []string{link, gw, v}, clouddrivertest.Deleted(t))
+}
+
+// A VPC's delete revokes the rules by which two of its security groups name each other, then deletes
+// the groups one at a time, as cloud-nuke's own code revokes the rules of the VPC's groups before it
+// deletes them. A group's rule whose source is the group itself goes with the group, and the default
+// group goes with the VPC.
+func TestAVPCsDeleteRevokesTheRulesThatLinkItsGroups(t *testing.T) {
+	const vpc, sg, ingress = "AWS::EC2::VPC", "AWS::EC2::SecurityGroup", "AWS::EC2::SecurityGroupIngress"
+	v := "aws/" + vpc + "/us-east-1/vpc-1"
+	a, b, def := "aws/"+sg+"/us-east-1/sg-a", "aws/"+sg+"/us-east-1/sg-b", "aws/"+sg+"/us-east-1/sg-default"
+	ab, ba := "aws/"+ingress+"/us-east-1/sgr-ab", "aws/"+ingress+"/us-east-1/sgr-ba"
+	r := registered(t, "vpc", []clouddriver.Resource{
+		{ID: v, Type: vpc, Scope: "us-east-1", Deletable: true, Properties: props(map[string]any{"IsDefault": false})},
+		{ID: a, Type: sg, Scope: "us-east-1", Deletable: true, References: refs(v, "VpcId", b, "SecurityGroupIngress.SourceSecurityGroupId")},
+		{ID: b, Type: sg, Scope: "us-east-1", Deletable: true, References: refs(v, "VpcId", a, "SecurityGroupIngress.SourceSecurityGroupId")},
+		{ID: def, Type: sg, Scope: "us-east-1", NotDeletableReason: "it is its VPC's default security group", References: refs(v, "VpcId")},
+		{ID: ab, Type: ingress, Scope: "us-east-1", Deletable: true, References: refs(a, "GroupId", b, "SourceSecurityGroupId")},
+		{ID: ba, Type: ingress, Scope: "us-east-1", Deletable: true, References: refs(b, "GroupId", a, "SourceSecurityGroupId")},
+		{ID: "aws/" + ingress + "/us-east-1/sgr-default", Type: ingress, Scope: "us-east-1", Deletable: true, References: refs(def, "GroupId", def, "SourceSecurityGroupId")},
+	})
+	nukeAll(t, r, "vpc-1")
+	require.Equal(t, [][]string{{ab, ba}, {a}, {b}, {v}}, clouddrivertest.DeleteCalls(t))
 }

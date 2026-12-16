@@ -27,7 +27,8 @@ func DriverTypes(ctx context.Context, cfg aws.Config) ([]clouddriver.Type, error
 // and deletes t's resources through the driver. Its config section's filters match the name, tags and
 // creation time the driver reports, and it leaves out what the driver says cannot be deleted. A type
 // the driver does not date is aged by the first-seen tag, stamped through the driver's update, when
-// the type offers one; otherwise its resources have no age.
+// the type offers one and a resource's properties hold a top-level Tags; otherwise its resources have
+// no age.
 func NewGeneric(t clouddriver.Type) AwsResource {
 	name, key := t.Names()
 	base := NewAwsResource(&resource.Resource[*clouddriver.Client]{

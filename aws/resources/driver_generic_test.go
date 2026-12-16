@@ -114,11 +114,11 @@ func olderThanAnHour(typ string) config.Config {
 // stamps the tag through an update, keeping the resource's own tags, and a time filter leaves the
 // resource out as too new; a later listing that finds the tag old enough keeps it.
 func TestAnUndatedGenericTypeIsAgedByItsFirstSeenTag(t *testing.T) {
-	const typ = "AWS::EC2::ClientVpnEndpoint"
-	id := "aws/" + typ + "/us-east-1/cvpn-1"
+	const typ = "AWS::ApiGateway::ClientCertificate"
+	id := "aws/" + typ + "/us-east-1/cert-1"
 	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
 	r := genericOf(t, []clouddriver.Type{undatedUpdatable(typ)}, []clouddriver.Resource{
-		{ID: id, Type: typ, Scope: "us-east-1", Name: "vpn", Deletable: true, Tags: map[string]string{"team": "a"}, Properties: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
+		{ID: id, Type: typ, Scope: "us-east-1", Name: "cert", Deletable: true, Tags: map[string]string{"team": "a"}, Properties: json.RawMessage(`{"Tags":[{"Key":"team","Value":"a"}]}`)},
 	})
 	ids, err := r.GetAndSetIdentifiers(run, olderThanAnHour(typ))
 	require.NoError(t, err)
@@ -129,11 +129,11 @@ func TestAnUndatedGenericTypeIsAgedByItsFirstSeenTag(t *testing.T) {
 
 	seen := util.FormatTimestamp(time.Now().Add(-48 * time.Hour))
 	r = genericOf(t, []clouddriver.Type{undatedUpdatable(typ)}, []clouddriver.Resource{
-		{ID: id, Type: typ, Scope: "us-east-1", Name: "vpn", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: seen}, Properties: json.RawMessage(`{"Tags":[{"Key":"` + util.FirstSeenTagKey + `","Value":"` + seen + `"}]}`)},
+		{ID: id, Type: typ, Scope: "us-east-1", Name: "cert", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: seen}, Properties: json.RawMessage(`{"Tags":[{"Key":"` + util.FirstSeenTagKey + `","Value":"` + seen + `"}]}`)},
 	})
 	ids, err = r.GetAndSetIdentifiers(run, olderThanAnHour(typ))
 	require.NoError(t, err)
-	require.Equal(t, []string{"cvpn-1"}, ids, "first seen two days ago")
+	require.Equal(t, []string{"cert-1"}, ids, "first seen two days ago")
 	require.Equal(t, []string{""}, clouddrivertest.Updated(t), "a tag already there is only read")
 }
 
@@ -172,9 +172,9 @@ func TestADatedGenericTypeIsNotStamped(t *testing.T) {
 
 // --exclude-first-seen turns the stamp off for a generic type; a run without it stamps.
 func TestExcludeFirstSeenStampsNoGenericResource(t *testing.T) {
-	const typ = "AWS::EC2::ClientVpnEndpoint"
+	const typ = "AWS::ApiGateway::ClientCertificate"
 	r := genericOf(t, []clouddriver.Type{undatedUpdatable(typ)}, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/us-east-1/cvpn-1", Type: typ, Scope: "us-east-1", Name: "vpn", Deletable: true, Properties: json.RawMessage(`{}`)},
+		{ID: "aws/" + typ + "/us-east-1/cert-1", Type: typ, Scope: "us-east-1", Name: "vpn", Deletable: true, Properties: json.RawMessage(`{"Tags":[]}`)},
 	})
 	excluded := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, true)
 	ids, err := r.GetAndSetIdentifiers(excluded, olderThanAnHour(typ))
@@ -187,40 +187,68 @@ func TestExcludeFirstSeenStampsNoGenericResource(t *testing.T) {
 	require.NoError(t, err)
 	updates := clouddrivertest.Updated(t)
 	require.Len(t, updates, 1)
-	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/cvpn-1 "), "a stamp without it: %s", updates[0])
+	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/cert-1 "), "a stamp without it: %s", updates[0])
 }
 
 // A generic resource the driver says cannot be deleted is left out before it is stamped, so the run
 // writes no tag on what it could never delete.
 func TestAnUndeletableGenericResourceIsNotStamped(t *testing.T) {
-	const typ = "AWS::EC2::ClientVpnEndpoint"
+	const typ = "AWS::ApiGateway::ClientCertificate"
 	r := genericOf(t, []clouddriver.Type{undatedUpdatable(typ)}, []clouddriver.Resource{
-		{ID: "aws/" + typ + "/us-east-1/cvpn-locked", Type: typ, Scope: "us-east-1", Name: "locked", NotDeletableReason: "AWS keeps it", Properties: json.RawMessage(`{}`)},
-		{ID: "aws/" + typ + "/us-east-1/cvpn-free", Type: typ, Scope: "us-east-1", Name: "free", Deletable: true, Properties: json.RawMessage(`{}`)},
+		{ID: "aws/" + typ + "/us-east-1/cert-locked", Type: typ, Scope: "us-east-1", Name: "locked", NotDeletableReason: "AWS keeps it", Properties: json.RawMessage(`{"Tags":[]}`)},
+		{ID: "aws/" + typ + "/us-east-1/cert-free", Type: typ, Scope: "us-east-1", Name: "free", Deletable: true, Properties: json.RawMessage(`{"Tags":[]}`)},
 	})
 	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
 	_, err := r.GetAndSetIdentifiers(run, config.Config{})
 	require.NoError(t, err)
 	updates := clouddrivertest.Updated(t)
 	require.Len(t, updates, 1)
-	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/cvpn-free "), updates[0])
+	require.True(t, strings.HasPrefix(updates[0], "aws/"+typ+"/us-east-1/cert-free "), updates[0])
 }
 
-// A resource that shows no tags is stamped with a list of them first; a type that keeps its tags as
-// a map refuses the list with invalidParams, so the stamp is sent once more as a map. A refusal of
-// any other kind is not tried again, and the resource is left out.
+// A resource whose Tags is null shows no shape for its tags, so it is stamped with a list of them
+// first; a type that keeps its tags as a map refuses the list with invalidParams, so the stamp is sent
+// once more as a map. A refusal of any other kind is not tried again, and the resource is left out.
 func TestAStampRefusedAsAListIsSentAsAMap(t *testing.T) {
-	const typ = "AWS::EC2::ClientVpnEndpoint"
-	mapped, denied := "aws/"+typ+"/us-east-1/cvpn-1/map-tags", "aws/"+typ+"/us-east-1/cvpn-2/map-tags-denied"
+	const typ = "AWS::Glue::Workflow"
+	mapped, denied := "aws/"+typ+"/us-east-1/flow-1/map-tags", "aws/"+typ+"/us-east-1/flow-2/map-tags-denied"
 	r := genericOf(t, []clouddriver.Type{undatedUpdatable(typ)}, []clouddriver.Resource{
-		{ID: mapped, Type: typ, Scope: "us-east-1", Name: "mapped", Deletable: true, Properties: json.RawMessage(`{}`)},
-		{ID: denied, Type: typ, Scope: "us-east-1", Name: "denied", Deletable: true, Properties: json.RawMessage(`{}`)},
+		{ID: mapped, Type: typ, Scope: "us-east-1", Name: "mapped", Deletable: true, Properties: json.RawMessage(`{"Tags":null}`)},
+		{ID: denied, Type: typ, Scope: "us-east-1", Name: "denied", Deletable: true, Properties: json.RawMessage(`{"Tags":null}`)},
 	})
 	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
 	ids, err := r.GetAndSetIdentifiers(run, config.Config{})
 	require.NoError(t, err)
-	require.Equal(t, []string{"cvpn-1/map-tags"}, ids, "the one the run could not stamp is left out")
+	require.Equal(t, []string{"flow-1/map-tags"}, ids, "the one the run could not stamp is left out")
 	updates := clouddrivertest.Updated(t)
 	require.Len(t, updates, 1, "no second try after accessDenied")
 	require.True(t, strings.HasPrefix(updates[0], mapped+` {"Tags":{"`+util.FirstSeenTagKey+`":"`), updates[0])
+}
+
+// A type that keeps its tags anywhere but a top-level Tags, as a Client VPN endpoint keeps them in
+// TagSpecifications and a Route 53 health check in HealthCheckTags, is not stamped, since the driver
+// refuses a Tags it does not have: its resources have no age, so a time filter leaves them out and
+// counts them, and a run with no time filter keeps them.
+func TestAGenericTypeWithItsTagsElsewhereIsNotStamped(t *testing.T) {
+	for typ, props := range map[string]string{
+		"AWS::EC2::ClientVpnEndpoint": `{"TagSpecifications":[{"ResourceType":"client-vpn-endpoint","Tags":[{"Key":"team","Value":"a"}]}]}`,
+		"AWS::Route53::HealthCheck":   `{"HealthCheckTags":[{"Key":"team","Value":"a"}]}`,
+		"AWS::Cognito::IdentityPool":  `{}`,
+	} {
+		t.Run(typ, func(t *testing.T) {
+			id := "aws/" + typ + "/us-east-1/res-1"
+			r := genericOf(t, []clouddriver.Type{undatedUpdatable(typ)}, []clouddriver.Resource{
+				{ID: id, Type: typ, Scope: "us-east-1", Name: "res", Deletable: true, Tags: map[string]string{"team": "a"}, Properties: json.RawMessage(props)},
+			})
+			run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+			ids, err := r.GetAndSetIdentifiers(run, olderThanAnHour(typ))
+			require.NoError(t, err)
+			require.Empty(t, ids)
+			require.Equal(t, 1, r.(interface{ UndatedCount() int }).UndatedCount())
+			ids, err = r.GetAndSetIdentifiers(run, config.Config{})
+			require.NoError(t, err)
+			require.Equal(t, []string{"res-1"}, ids)
+			require.Equal(t, []string{""}, clouddrivertest.Updated(t), "no stamp")
+		})
+	}
 }
