@@ -6,6 +6,7 @@ package clouddrivertest
 import (
 	"bufio"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,7 +28,24 @@ const (
 	callsEnv = "CLOUDDRIVERTEST_DELETE_CALLS"
 	// typesEnv holds the types the stand-in describes, as JSON.
 	typesEnv = "CLOUDDRIVERTEST_TYPES"
+	// cloudEnv holds the cloud the stand-in says it serves.
+	cloudEnv = "CLOUDDRIVERTEST_CLOUD"
+	// disabledEnv holds the scopes the stand-in cannot list, each with its reason, as JSON.
+	disabledEnv = "CLOUDDRIVERTEST_DISABLED"
 )
+
+// DisableScopes has the stand-in Use started report each scope in reasons as disabled, for its reason,
+// such as regionNotEnabled or notOffered, as the driver does a scope it cannot list a type in. A list
+// sends nothing from such a scope, and a delete or get of a resource there fails with accessDenied. A
+// list of "all" scopes covers these too.
+func DisableScopes(t *testing.T, reasons map[string]string) {
+	t.Helper()
+	raw, err := json.Marshal(reasons)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(disabledEnv, string(raw))
+}
 
 // UseTypes has the stand-in Use started describe types when asked for its types.
 func UseTypes(t *testing.T, types []clouddriver.Type) {
@@ -79,13 +97,14 @@ func ServeIfAsked() {
 	os.Exit(0)
 }
 
-// Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. A list
-// answers the resources of its type in the scopes it names, and a get those with the IDs it names. A delete fails every ID unless it allows
-// cascades, which cloud-nuke always does, fails one whose expect differs from the resource's uid or
-// creation time with conflict, and fails a resource that is not deletable with notDeletable, as the
-// driver does. It also fails an ID it does not hold, where the driver would
-// answer alreadyGone, so a test sees the client send only IDs it listed. The end of a resource's ID
-// picks other answers:
+// Use points cloud-nuke's driver for cloud at the stand-in, holding resources, for the test. Its
+// configure says it serves cloud. A list answers the resources of its type in the scopes it names, and
+// a get those with the IDs it names. A delete that names one ID twice fails whole with invalidParams,
+// as the driver's does. Otherwise it fails every ID unless it allows cascades, which cloud-nuke always
+// does, fails one whose expect differs from the resource's uid or creation time with expectMismatch,
+// and fails a resource that is not deletable with notDeletable, as the driver does. It also fails an
+// ID it does not hold, where the driver would answer alreadyGone, so a test sees the client send only
+// IDs it listed. The end of a resource's ID picks other answers:
 //
 //   - "/unreadable" makes its scope one the list could not read, and is not listed;
 //   - "/refused" fails its delete with dependencyViolation;
@@ -102,10 +121,13 @@ func Use(t *testing.T, cloud string, resources []clouddriver.Resource) {
 	t.Setenv(deletedEnv, filepath.Join(t.TempDir(), "deleted"))
 	t.Setenv(updatedEnv, filepath.Join(t.TempDir(), "updated"))
 	t.Setenv(callsEnv, filepath.Join(t.TempDir(), "calls"))
+	t.Setenv(cloudEnv, cloud)
 	t.Setenv(clouddriver.EnvVar(cloud), os.Args[0])
 }
 
 func serve(resources []clouddriver.Resource) {
+	var disabled map[string]string
+	_ = json.Unmarshal([]byte(os.Getenv(disabledEnv)), &disabled)
 	out := json.NewEncoder(os.Stdout)
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
@@ -122,7 +144,7 @@ func serve(resources []clouddriver.Resource) {
 		}
 		switch req.Method {
 		case "configure":
-			answer(map[string]any{})
+			answer(map[string]any{"cloud": os.Getenv(cloudEnv)})
 		case "types":
 			var types []clouddriver.Type
 			_ = json.Unmarshal([]byte(os.Getenv(typesEnv)), &types)
@@ -134,11 +156,11 @@ func serve(resources []clouddriver.Resource) {
 				IncludeProperties bool            `json:"includeProperties"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
-			scopes := scopesOf(p.Scopes, resources)
+			scopes := scopesOf(p.Scopes, resources, disabled)
 			n := 0
 			unread := map[string]bool{}
 			for _, r := range resources {
-				if r.Type != p.Type || !slices.Contains(scopes, r.Scope) {
+				if r.Type != p.Type || !slices.Contains(scopes, r.Scope) || disabled[r.Scope] != "" {
 					continue
 				}
 				if strings.HasSuffix(r.ID, "/unreadable") {
@@ -154,6 +176,10 @@ func serve(resources []clouddriver.Resource) {
 			}
 			var statuses []any
 			for _, sc := range scopes {
+				if reason := disabled[sc]; reason != "" {
+					statuses = append(statuses, map[string]any{"scope": sc, "status": "disabled", "reason": reason})
+					continue
+				}
 				if unread[sc] {
 					statuses = append(statuses, map[string]any{"scope": sc, "status": "unknown", "error": map[string]any{"kind": "accessDenied", "message": "not authorized to list " + sc}})
 					continue
@@ -180,24 +206,38 @@ func serve(resources []clouddriver.Resource) {
 			fail := func(id, kind, message string) map[string]any {
 				return map[string]any{"id": id, "status": "error", "error": map[string]any{"kind": kind, "message": message}}
 			}
-			var results []any
+			// An entry is a bare id, or an id with what the tool expects of it.
+			type entry struct {
+				ID     string           `json:"id"`
+				Expect *json.RawMessage `json:"expect"`
+			}
+			items := make([]entry, len(p.IDs))
 			var asked []string
-			for _, raw := range p.IDs {
-				// An entry is a bare id, or an id with what the tool expects of it.
-				var item struct {
-					ID     string           `json:"id"`
-					Expect *json.RawMessage `json:"expect"`
+			for i, raw := range p.IDs {
+				if json.Unmarshal(raw, &items[i].ID) != nil {
+					_ = json.Unmarshal(raw, &items[i])
 				}
-				if json.Unmarshal(raw, &item.ID) != nil {
-					_ = json.Unmarshal(raw, &item)
-				}
+				asked = append(asked, items[i].ID)
+			}
+			if f, err := os.OpenFile(os.Getenv(callsEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(strings.Join(asked, " ") + "\n")
+				_ = f.Close()
+			}
+			// The driver refuses a delete that names one ID twice whole, before it deletes any.
+			if twice := repeated(asked); twice != "" {
+				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": twice + " is given twice", "data": map[string]any{"kind": "invalidParams"}}})
+				continue
+			}
+			var results []any
+			for _, item := range items {
 				id := item.ID
-				asked = append(asked, id)
 				r, held := byID[id]
 				expect, empty := expectIn(item.Expect)
 				switch {
 				case empty:
 					results = append(results, fail(id, "invalidParams", "an expect must name uid or createdAt"))
+				case held && disabled[r.Scope] != "":
+					results = append(results, fail(id, "accessDenied", "the driver cannot reach "+r.Scope))
 				case !p.AllowCascade:
 					results = append(results, fail(id, "cascadeNotAllowed", "deleting "+id+" takes its children"))
 				case !held:
@@ -223,10 +263,6 @@ func serve(resources []clouddriver.Resource) {
 					}
 				}
 			}
-			if f, err := os.OpenFile(os.Getenv(callsEnv), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-				_, _ = f.WriteString(strings.Join(asked, " ") + "\n")
-				_ = f.Close()
-			}
 			answer(map[string]any{"results": results})
 		case "get":
 			var p struct {
@@ -243,6 +279,10 @@ func serve(resources []clouddriver.Resource) {
 					continue
 				}
 				r := resources[i]
+				if disabled[r.Scope] != "" {
+					failed = append(failed, map[string]any{"id": id, "error": map[string]any{"kind": "accessDenied", "message": "the driver cannot reach " + r.Scope}})
+					continue
+				}
 				if !p.IncludeProperties {
 					r.Properties = nil
 				}
@@ -296,9 +336,21 @@ func serve(resources []clouddriver.Resource) {
 	}
 }
 
+// repeated is an ID ids holds twice, or "".
+func repeated(ids []string) string {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			return id
+		}
+		seen[id] = true
+	}
+	return ""
+}
+
 // scopesOf reads a list's scopes: the names it gives, or, for "all", the scope of each resource the
-// stand-in holds.
-func scopesOf(raw json.RawMessage, resources []clouddriver.Resource) []string {
+// stand-in holds and each scope it reports disabled.
+func scopesOf(raw json.RawMessage, resources []clouddriver.Resource, disabled map[string]string) []string {
 	var scopes []string
 	if json.Unmarshal(raw, &scopes) == nil {
 		return scopes
@@ -306,6 +358,11 @@ func scopesOf(raw json.RawMessage, resources []clouddriver.Resource) []string {
 	for _, r := range resources {
 		if !slices.Contains(scopes, r.Scope) {
 			scopes = append(scopes, r.Scope)
+		}
+	}
+	for _, sc := range slices.Sorted(maps.Keys(disabled)) {
+		if !slices.Contains(scopes, sc) {
+			scopes = append(scopes, sc)
 		}
 	}
 	return scopes
