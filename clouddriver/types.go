@@ -3,6 +3,7 @@ package clouddriver
 import (
 	"context"
 	"fmt"
+	"slices"
 )
 
 // Type is one resource type the driver describes.
@@ -11,7 +12,8 @@ type Type struct {
 	Type string `json:"type"`
 	// ScopeKinds are the kinds of scope its resources live in: global, region or zone.
 	ScopeKinds []string `json:"scopeKinds"`
-	Methods    []string `json:"methods"`
+	// Methods are what the driver can do with its resources, such as list, get and delete.
+	Methods []string `json:"methods"`
 	// Taggable reports whether its resources carry tags, or labels on Google Cloud.
 	Taggable bool `json:"taggable"`
 }
@@ -25,4 +27,9 @@ func (d *Client) Types(ctx context.Context) ([]Type, error) {
 		return nil, fmt.Errorf("asking the cloud driver for its types: %w", err)
 	}
 	return result.Types, nil
+}
+
+// ListsAndDeletes reports whether the driver can both list t's resources and delete them.
+func (t Type) ListsAndDeletes() bool {
+	return slices.Contains(t.Methods, "list") && slices.Contains(t.Methods, "delete")
 }
