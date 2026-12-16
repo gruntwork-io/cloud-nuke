@@ -14,8 +14,7 @@ import (
 )
 
 // GetAllRegisteredResources - returns a list of all registered resources without initialization.
-// This is useful for listing all resources without initializing them. Their names do not depend on
-// the driver's types, so the driver is not asked.
+// This is useful for listing all resources without initializing them.
 func GetAllRegisteredResources() []*resources.AwsResource {
 	registeredResources := getRegisteredGlobalResources(nil)
 	registeredResources = append(registeredResources, getRegisteredRegionalResources(nil)...)
@@ -39,7 +38,7 @@ func GetAndInitRegisteredResources(session aws.Config, region, accountID string)
 }
 
 // getRegisteredGlobalResources returns the global resource types, each moved to the driver as
-// moverFor(types) decides.
+// moversFor(types) decides.
 // Note: The order is important for IAM resources due to dependencies:
 // 1. Users (removes itself from groups, detaches its policies)
 // 2. Groups (removes remaining users, detaches its policies)
@@ -48,10 +47,14 @@ func GetAndInitRegisteredResources(session aws.Config, region, accountID string)
 // 5. Instance Profiles (any remaining standalone profiles)
 // 6. Policies (now fully detached from all entities)
 func getRegisteredGlobalResources(types []clouddriver.Type) []resources.AwsResource {
-	moved := moverFor(types)
+	moved, _ := moversFor(types)
 	global := []resources.AwsResource{
 		moved(resources.NewCloudfrontDistributions(), "AWS::CloudFront::Distribution", resources.Global(), resources.LiftProtections()),
-		moved(resources.NewDBGlobalClusters(), "AWS::RDS::GlobalCluster", resources.Global(), resources.AlsoList("AWS::DocDB::GlobalCluster", "AWS::Neptune::GlobalCluster")),
+		// AWS refuses cloud-nuke's own delete of a global database that still has a member cluster, which
+		// the driver's would first detach; rds-global-cluster-membership detaches members, in each region,
+		// before the global region runs last.
+		moved(resources.NewDBGlobalClusters(), "AWS::RDS::GlobalCluster", resources.Global(), resources.AlsoList("AWS::DocDB::GlobalCluster", "AWS::Neptune::GlobalCluster"),
+			resources.RefuseWhileHeld("InvalidGlobalClusterStateFault", "GlobalClusterIdentifier", "GlobalClusterIdentifier", "AWS::RDS::DBCluster", "AWS::DocDB::DBCluster", "AWS::Neptune::DBCluster")),
 		// IAM deletion order: Users -> Groups -> Roles -> ServiceLinkedRoles -> InstanceProfiles -> Policies
 		moved(resources.NewIAMUsers(), "AWS::IAM::User", resources.Global(), resources.AlsoDeleteMatching("AWS::IAM::VirtualMFADevice", "Users", "UserName")),
 		moved(resources.NewIAMGroups(), "AWS::IAM::Group", resources.Global()),
@@ -75,25 +78,30 @@ func getRegisteredGlobalResources(types []clouddriver.Type) []resources.AwsResou
 }
 
 // getRegisteredRegionalResources returns the regional resource types, each moved to the driver as
-// moverFor(types) decides.
+// moversFor(types) decides.
 func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsResource {
-	moved := moverFor(types)
+	moved, nativeWhen := moversFor(types)
 	// Note: The order is important because it determines the order of nuking resources. Some resources need to
 	// be deleted before others (Dependencies between resources exist). For example, we want to delete all EC2
 	// instances before deleting the VPC.
 	regional := []resources.AwsResource{
 		moved(resources.NewAccessAnalyzer(), "AWS::AccessAnalyzer::Analyzer", resources.IdentifyByName()),
-		moved(resources.NewACM(), "AWS::CertificateManager::Certificate", resources.NameFromProperty("DomainName"), resources.SkipWhenSet("InUseBy")),
+		// cloud-nuke's own code has no creation time for an imported certificate, so a time filter never
+		// takes one. The driver dates it by its import and reports nothing that marks it imported, so a
+		// run with a time filter lists certificates with cloud-nuke's own code.
+		nativeWhen(resources.NewACM(), func(c config.Config) bool { return c.ACM.HasTimeFilter() }, "AWS::CertificateManager::Certificate", resources.NameFromProperty("DomainName"), resources.SkipWhenSet("InUseBy")),
 		moved(resources.NewACMPCA(), "AWS::ACMPCA::CertificateAuthority", resources.NoName(), resources.LiftProtections(), resources.TimeFromProperty("LastStateChangeAt"), resources.SkipWhen("Status", "DELETED")),
 		moved(resources.NewAMIs(), "AWS::EC2::Image", resources.IdentifyByProperty("ImageId"), resources.SkipWhenMatches("Name", "^AwsBackup"), resources.SkipWhenTagged("aws-managed", "true"), resources.ThenDelete("AWS::EC2::Snapshot", "SnapshotId", "BlockDeviceMappings.Ebs.SnapshotId")),
 		moved(resources.NewApiGateway(), "AWS::ApiGateway::RestApi", resources.AlsoDelete("AWS::ApiGateway::BasePathMapping"), resources.AlsoDelete("AWS::ApiGateway::BasePathMappingV2")),
 		moved(resources.NewApiGatewayV2(), "AWS::ApiGatewayV2::Api", resources.AlsoDelete("AWS::ApiGatewayV2::ApiMapping")),
-		moved(resources.NewASGroups(), "AWS::AutoScaling::AutoScalingGroup"),
+		// AWS refuses cloud-nuke's own forced delete of a group whose deletion protection is
+		// prevent-force-deletion.
+		moved(resources.NewASGroups(), "AWS::AutoScaling::AutoScalingGroup", resources.SkipWhen("DeletionProtection", "prevent-force-deletion")),
 		moved(resources.NewAppRunnerService(), "AWS::AppRunner::Service"),
 		moved(resources.NewBackupPlan(), "AWS::Backup::BackupPlan", resources.NameFromProperty("BackupPlan.BackupPlanName"), resources.AlsoDelete("AWS::Backup::BackupSelection")),
 		moved(resources.NewBackupVault(), "AWS::Backup::BackupVault", resources.SkipUndeletable(), resources.SkipWhenMatches("BackupVaultName", "(?i)^default$")),
 		moved(resources.NewManagedPrometheus(), "AWS::APS::Workspace", resources.IdentifyByProperty("WorkspaceId"), resources.NameFromProperty("Alias")),
-		moved(resources.NewGrafana(), "AWS::Grafana::Workspace", resources.OnlyWhen("Status", "ACTIVE")),
+		moved(resources.NewGrafana(), "AWS::Grafana::Workspace", resources.NameFromProperty("Name"), resources.OnlyWhen("Status", "ACTIVE")),
 		moved(resources.NewEventBridgeSchedule(), "AWS::Scheduler::Schedule", resources.JoinedIdentity("|", "GroupName", "Name")),
 		moved(resources.NewEventBridgeScheduleGroup(), "AWS::Scheduler::ScheduleGroup", resources.SkipUndeletable(), resources.OnlyWhen("State", "ACTIVE")),
 		moved(resources.NewEventBridgeArchive(), "AWS::Events::Archive"),
@@ -109,12 +117,12 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewConfigServiceRecorders(), "AWS::Config::ConfigurationRecorder", resources.SkipUndeletable()),
 		moved(resources.NewConfigServiceRules(), "AWS::Config::ConfigRule", resources.AlsoDelete("AWS::Config::RemediationConfiguration")),
 		moved(resources.NewDataPipeline(), "AWS::DataPipeline::Pipeline"),
-		moved(resources.NewDataSyncTask(), "AWS::DataSync::Task"),
+		moved(resources.NewDataSyncTask(), "AWS::DataSync::Task", resources.NameFromProperty("Name")),
 		moved(resources.NewDataSyncLocation(), "AWS::DataSync::LocationS3", resources.NameFromProperty("LocationUri"), resources.AlsoList("AWS::DataSync::LocationAzureBlob", "AWS::DataSync::LocationEFS", "AWS::DataSync::LocationFSxLustre", "AWS::DataSync::LocationFSxONTAP", "AWS::DataSync::LocationFSxOpenZFS", "AWS::DataSync::LocationFSxWindows", "AWS::DataSync::LocationHDFS", "AWS::DataSync::LocationNFS", "AWS::DataSync::LocationObjectStorage", "AWS::DataSync::LocationSMB")),
 		moved(resources.NewDynamoDB(), "AWS::DynamoDB::Table", resources.LiftProtections()),
 		moved(resources.NewEBSVolumes(), "AWS::EC2::Volume", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "creating", "error")),
 		moved(resources.NewEBApplications(), "AWS::ElasticBeanstalk::Application", resources.AlsoDelete("AWS::ElasticBeanstalk::Environment")),
-		moved(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDelete("AWS::EC2::EIP")),
+		moved(resources.NewEC2Instances(), "AWS::EC2::Instance", resources.NameFromTag("Name"), resources.TimeFromProperty("LaunchTime"), resources.IgnoreCreationTime(), resources.SkipUndeletable(), resources.OnlyWhen("State.Name", "running", "pending", "stopped", "stopping"), resources.AlsoDelete("AWS::EC2::EIP")),
 		moved(resources.NewEC2DedicatedHosts(), "AWS::EC2::Host", resources.NameFromTag("Name"), resources.OnlyWhen("State", "available", "under-assessment", "permanent-failure"), resources.SkipWhenSet("Instances")),
 		moved(resources.NewEC2KeyPairs(), "AWS::EC2::KeyPair", resources.IdentifyByProperty("KeyPairId"), resources.SkipWhenCascadeKept("AWS::SSM::Parameter", "/ec2/keypair/", "KeyPairId", func(c config.Config) config.ResourceType { return c.SSMParameter })),
 		moved(resources.NewEC2PlacementGroups(), "AWS::EC2::PlacementGroup", resources.FirstSeenAge()),
@@ -130,7 +138,9 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewECSServices(), "AWS::ECS::Service", resources.IdentifyByProperty("ServiceArn")),
 		moved(resources.NewEgressOnlyInternetGateway(), "AWS::EC2::EgressOnlyInternetGateway", resources.NameFromTag("Name")),
 		moved(resources.NewElasticFileSystem(), "AWS::EFS::FileSystem", resources.NameFromTag("Name"), resources.AlsoDelete("AWS::EFS::AccessPoint"), resources.AlsoDelete("AWS::EFS::MountTarget")),
-		moved(resources.NewEIPAddresses(), "AWS::EC2::EIP", resources.IdentifyByProperty("AllocationId"), resources.NameFromTag("Name"), resources.FirstSeenAge()),
+		// AWS refuses cloud-nuke's own release of an address still associated with an instance, which
+		// the driver's delete would first disassociate.
+		moved(resources.NewEIPAddresses(), "AWS::EC2::EIP", resources.IdentifyByProperty("AllocationId"), resources.NameFromTag("Name"), resources.FirstSeenAge(), resources.RefuseWhenSet("InstanceId", "InvalidIPAddress.InUse")),
 		moved(resources.NewEKSClusters(), "AWS::EKS::Cluster", resources.AlsoDelete("AWS::EKS::Nodegroup"), resources.AlsoDelete("AWS::EKS::FargateProfile")),
 		moved(resources.NewElasticCacheServerless(), "AWS::ElastiCache::ServerlessCache", resources.OnlyWhen("Status", "available")),
 		moved(resources.NewElasticaches(), "AWS::ElastiCache::ReplicationGroup", resources.AlsoList("AWS::ElastiCache::CacheCluster"), resources.SkipTypeWhenSet("AWS::ElastiCache::CacheCluster", "ReplicationGroupId")),
@@ -150,21 +160,23 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewMSKCluster(), "AWS::MSK::Cluster", resources.AlsoList("AWS::MSK::ServerlessCluster")),
 		moved(resources.NewMQBroker(), "AWS::AmazonMQ::Broker"),
 		moved(resources.NewNatGateways(), "AWS::EC2::NatGateway", resources.NameFromTag("Name"), resources.DefaultsByVPC(func(c config.Config) bool { return c.NATGateway.DefaultOnly })),
-		moved(resources.NewOpenSearchDomains(), "AWS::OpenSearchService::Domain", resources.FirstSeenAge()),
+		moved(resources.NewOpenSearchDomains(), "AWS::OpenSearchService::Domain", resources.FirstSeenAgeFromNextRunWhenTimed()),
 		resources.NewDBGlobalClusterMemberships(),
 		// RDS's API serves DocumentDB and Neptune too. cloud-nuke's own code lists every engine's
 		// instances, clusters and DB parameter groups, as rds-global-cluster does global clusters, which
 		// the driver lists under each service's types.
 		moved(resources.NewDBInstances(), "AWS::RDS::DBInstance", resources.LiftProtections(), resources.AlsoList("AWS::DocDB::DBInstance", "AWS::Neptune::DBInstance")),
-		moved(resources.NewDBSubnetGroups(), "AWS::RDS::DBSubnetGroup", resources.FirstSeenAge()),
-		moved(resources.NewDBClusters(), "AWS::RDS::DBCluster", resources.LiftProtections(), resources.AlsoList("AWS::DocDB::DBCluster", "AWS::Neptune::DBCluster")),
+		moved(resources.NewDBSubnetGroups(), "AWS::RDS::DBSubnetGroup", resources.SkipUndeletable(), resources.FirstSeenAgeFromNextRunWhenTimed()),
+		// AWS refuses cloud-nuke's own delete of a cluster still in a global database, which the driver's
+		// would first detach; rds-global-cluster-membership, earlier in the region, detaches it.
+		moved(resources.NewDBClusters(), "AWS::RDS::DBCluster", resources.LiftProtections(), resources.AlsoList("AWS::DocDB::DBCluster", "AWS::Neptune::DBCluster"), resources.RefuseWhenSet("GlobalClusterIdentifier", "InvalidDBClusterStateFault")),
 		moved(resources.NewRdsProxy(), "AWS::RDS::DBProxy"),
 		moved(resources.NewRdsSnapshot(), "AWS::RDS::DBSnapshot", resources.IdentifyByProperty("DBSnapshotIdentifier"), resources.NameFromProperty("DBSnapshotIdentifier"), resources.SkipUndeletable(), resources.OnlyWhen("Status", "available", "failed")),
 		moved(resources.NewRdsClusterSnapshot(), "AWS::RDS::ClusterSnapshot", resources.IdentifyByProperty("DBClusterSnapshotIdentifier"), resources.NameFromProperty("DBClusterSnapshotIdentifier"), resources.OnlyWhen("Status", "available", "failed"), resources.SkipWhen("SnapshotType", "automated", "awsbackup")),
 		moved(resources.NewRdsParameterGroup(), "AWS::RDS::DBParameterGroup", resources.SkipUndeletable(), resources.AlsoList("AWS::Neptune::DBParameterGroup")),
 		moved(resources.NewRedshiftClusters(), "AWS::Redshift::Cluster"),
 		moved(resources.NewRedshiftSnapshotCopyGrants(), "AWS::Redshift::SnapshotCopyGrant", resources.IdentifyByName()),
-		moved(resources.NewResourceShares(), "AWS::RAM::ResourceShare"),
+		moved(resources.NewResourceShares(), "AWS::RAM::ResourceShare", resources.OnlyWhen("Status", "ACTIVE")),
 		moved(resources.NewS3AccessPoints(), "AWS::S3::AccessPoint"),
 		moved(resources.NewS3ObjectLambdaAccessPoints(), "AWS::S3ObjectLambda::AccessPoint"),
 		moved(resources.NewSageMakerNotebookInstances(), "AWS::SageMaker::NotebookInstance", resources.IdentifyByName()),
@@ -172,7 +184,7 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		moved(resources.NewSageMakerEndpoint(), "AWS::SageMaker::Endpoint", resources.IdentifyByName(), resources.AlsoDelete("AWS::SageMaker::InferenceComponent")),
 		moved(resources.NewSageMakerEndpointConfig(), "AWS::SageMaker::EndpointConfig", resources.IdentifyByName()),
 		moved(resources.NewSecretsManagerSecrets(), "AWS::SecretsManager::Secret", resources.TimeFromProperty("LastAccessedDate")),
-		moved(resources.NewSSMParameter(), "AWS::SSM::Parameter", resources.TimeFromProperty("LastModifiedDate")),
+		moved(resources.NewSSMParameter(), "AWS::SSM::Parameter", resources.TimeFromProperty("LastModifiedDate"), resources.SkipWhenMatches("Name", "^/aws/")),
 		moved(resources.NewSecurityHub(), "AWS::SecurityHub::Hub", resources.NoName()),
 		moved(resources.NewSesConfigurationSet(), "AWS::SES::ConfigurationSet"),
 		moved(resources.NewSesEmailTemplates(), "AWS::SES::Template"),
@@ -202,7 +214,7 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 		// 2. Network Interfaces (ENIs must be deleted before security groups and subnets)
 		moved(resources.NewNetworkInterface(), "AWS::EC2::NetworkInterface", resources.NameFromTag("Name"), resources.OnlyWhen("InterfaceType", "interface"), resources.FirstSeenAge(), resources.DefaultsByVPCProperty(func(c config.Config) bool { return c.NetworkInterface.DefaultOnly }, "VpcId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 3. Security Groups (must be deleted before VPC, after ENIs that reference them)
-		resources.NativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
+		nativeWhen(resources.NewSecurityGroup(), func(c config.Config) bool { return c.SecurityGroup.DefaultOnly }, "AWS::EC2::SecurityGroup", resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupIngress", "SourceSecurityGroupId"), resources.AlsoDeleteNamedBy("AWS::EC2::SecurityGroupEgress", "DestinationSecurityGroupId"), resources.AlsoDelete("AWS::EC2::EIP"), resources.AlsoDelete("AWS::EC2::Instance")),
 		// 4. Network ACLs (must be deleted before subnets)
 		moved(resources.NewNetworkACL(), "AWS::EC2::NetworkAcl", resources.NameFromTag("Name"), resources.SkipUndeletable(), resources.FirstSeenAge(), resources.AlsoDelete("AWS::EC2::SubnetNetworkAclAssociation")),
 		// 5. Subnets (after ENIs, security groups, network ACLs)
@@ -227,31 +239,67 @@ func getRegisteredRegionalResources(types []clouddriver.Type) []resources.AwsRes
 	return regional
 }
 
-// moverFor returns resources.DriverBacked, but for a type whose cloud-nuke code filters on tags that
-// the driver, by types, reports none of: that type keeps cloud-nuke's own code, since through the
-// driver no tag, cloud-nuke-excluded among them, could keep one of its resources. Without types,
-// every type moves.
-func moverFor(types []clouddriver.Type) func(resources.AwsResource, string, ...resources.DriverBackedOption) resources.AwsResource {
-	untagged := map[string]bool{}
-	for _, t := range types {
-		untagged[t.Type] = !t.Taggable
-	}
-	return func(r resources.AwsResource, driverType string, opts ...resources.DriverBackedOption) resources.AwsResource {
-		tagged, ok := tagsOf[driverType]
-		if !ok {
-			tagged = driverType
-		}
-		if untagged[tagged] {
-			if _, logged := keptOwn.LoadOrStore(r.ResourceName(), true); !logged {
-				logging.Debugf("[cloud driver] keeping %s on cloud-nuke's own code: the driver reports no tags for %s, so no tag could keep one of its resources", r.ResourceName(), tagged)
-			}
+// moversFor returns the registry's two ways to move a type to the driver: moved wraps it in
+// resources.DriverBacked, and nativeWhen in resources.NativeWhen. Each keeps the type on cloud-nuke's
+// own code where ownCodeFor(types) says to.
+func moversFor(types []clouddriver.Type) (
+	moved func(resources.AwsResource, string, ...resources.DriverBackedOption) resources.AwsResource,
+	nativeWhen func(resources.AwsResource, func(config.Config) bool, string, ...resources.DriverBackedOption) resources.AwsResource,
+) {
+	own := ownCodeFor(types)
+	moved = func(r resources.AwsResource, driverType string, opts ...resources.DriverBackedOption) resources.AwsResource {
+		if own(r, driverType, opts) {
 			return r
 		}
 		return resources.DriverBacked(r, driverType, opts...)
 	}
+	nativeWhen = func(r resources.AwsResource, use func(config.Config) bool, driverType string, opts ...resources.DriverBackedOption) resources.AwsResource {
+		if own(r, driverType, opts) {
+			return r
+		}
+		return resources.NativeWhen(r, use, driverType, opts...)
+	}
+	return moved, nativeWhen
 }
 
-// keptOwn holds the name of each type moverFor kept on cloud-nuke's own code and said so.
+// ownCodeFor returns whether a type keeps cloud-nuke's own code, given the driver's types: when the
+// driver does not report its driver type, or a type its AlsoList names, as one it both lists and
+// deletes, since through the driver some of its resources could not be found or deleted; or when its
+// cloud-nuke code filters on tags that the driver reports none of, since through the driver no tag,
+// cloud-nuke-excluded among them, could keep one of its resources. It says why once a type, in a debug
+// line. Without types, every type moves.
+func ownCodeFor(types []clouddriver.Type) func(resources.AwsResource, string, []resources.DriverBackedOption) bool {
+	known := map[string]clouddriver.Type{}
+	for _, t := range types {
+		known[t.Type] = t
+	}
+	keep := func(r resources.AwsResource, format string, args ...any) bool {
+		if _, logged := keptOwn.LoadOrStore(r.ResourceName(), true); !logged {
+			logging.Debugf("[cloud driver] keeping %s on cloud-nuke's own code: "+format, append([]any{r.ResourceName()}, args...)...)
+		}
+		return true
+	}
+	return func(r resources.AwsResource, driverType string, opts []resources.DriverBackedOption) bool {
+		if types == nil {
+			return false
+		}
+		for _, typ := range resources.ListedDriverTypes(driverType, opts...) {
+			if t, ok := known[typ]; !ok || !t.ListsAndDeletes() {
+				return keep(r, "the driver does not both list and delete %s", typ)
+			}
+		}
+		tagged, ok := tagsOf[driverType]
+		if !ok {
+			tagged = driverType
+		}
+		if t, ok := known[tagged]; ok && !t.Taggable {
+			return keep(r, "the driver reports no tags for %s, so no tag could keep one of its resources", tagged)
+		}
+		return false
+	}
+}
+
+// keptOwn holds the name of each type ownCodeFor kept on cloud-nuke's own code and said so.
 var keptOwn sync.Map
 
 // tagsOf names, for each moved type whose cloud-nuke code does not filter on its own resources' tags,

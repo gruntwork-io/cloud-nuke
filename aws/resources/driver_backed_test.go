@@ -1338,3 +1338,124 @@ func TestADeleteNamesEachResourceOnce(t *testing.T) {
 	}
 	require.Equal(t, [][]string{{address}, {vm}}, clouddrivertest.DeleteCalls(t))
 }
+
+// FirstSeenAgeFromNextRunWhenTimed leaves out a resource the run stamps first only when the config
+// sets a time filter, as cloud-nuke's own code leaves out a new OpenSearch domain: its age is then the
+// run's clock, which a run that takes what is newer than an hour would otherwise take.
+func TestFirstSeenAgeFromNextRunWhenTimedLeavesOutWhatItStampsUnderATimeFilter(t *testing.T) {
+	const typ = "AWS::OpenSearchService::Domain"
+	seen := time.Now().Add(-30 * time.Minute)
+	r := driverBacked(t, []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/seen", Type: typ, Scope: "us-east-1", Name: "seen", Deletable: true, Tags: map[string]string{util.FirstSeenTagKey: util.FormatTimestamp(seen)}},
+		{ID: "aws/" + typ + "/us-east-1/new", Type: typ, Scope: "us-east-1", Name: "new", Deletable: true, Properties: json.RawMessage(`{"Tags":[]}`)},
+	}, NewOpenSearchDomains(), typ, FirstSeenAgeFromNextRunWhenTimed())
+	run := context.WithValue(context.Background(), util.ExcludeFirstSeenTagKey, false)
+	cutoff := time.Now().Add(-time.Hour)
+	ids, err := r.GetAndSetIdentifiers(run, config.Config{OpenSearchDomain: config.ResourceType{IncludeRule: config.FilterRule{TimeAfter: &cutoff}}})
+	require.NoError(t, err)
+	require.Equal(t, []string{"seen"}, ids, "the domain stamped this run waits for a later one")
+	require.Equal(t, 0, r.(interface{ UndatedCount() int }).UndatedCount(), "its age is known")
+	ids, err = r.GetAndSetIdentifiers(run, config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"seen", "new"}, ids, "without a time filter, the stamped domain is taken")
+	require.Len(t, clouddrivertest.Updated(t), 2)
+}
+
+// IgnoreCreationTime dates a resource only by TimeFromProperty's property, as cloud-nuke's own code
+// dates an EC2 instance only by its LaunchTime: an instance made long ago and started again now is
+// new, and one with no LaunchTime has no age, rather than the age of when it was made.
+func TestIgnoreCreationTimeDatesOnlyByTheProperty(t *testing.T) {
+	const typ = "AWS::EC2::Instance"
+	made := time.Now().Add(-48 * time.Hour)
+	launched := func(at time.Time) json.RawMessage {
+		return json.RawMessage(`{"LaunchTime":"` + at.UTC().Format(time.RFC3339) + `"}`)
+	}
+	fixtures := []clouddriver.Resource{
+		{ID: "aws/" + typ + "/us-east-1/i-restarted", Type: typ, Scope: "us-east-1", CreatedAt: &made, Deletable: true, Tags: map[string]string{}, Properties: launched(time.Now())},
+		{ID: "aws/" + typ + "/us-east-1/i-old", Type: typ, Scope: "us-east-1", CreatedAt: &made, Deletable: true, Tags: map[string]string{}, Properties: launched(made)},
+		{ID: "aws/" + typ + "/us-east-1/i-unknown", Type: typ, Scope: "us-east-1", CreatedAt: &made, Deletable: true, Tags: map[string]string{}, Properties: json.RawMessage(`{}`)},
+	}
+	cutoff := time.Now().Add(-time.Hour)
+	olderThanAnHour := config.Config{EC2: config.ResourceType{ExcludeRule: config.FilterRule{TimeAfter: &cutoff}}}
+	r := driverBacked(t, fixtures, NewEC2Instances(), typ, TimeFromProperty("LaunchTime"), IgnoreCreationTime())
+	ids, err := r.GetAndSetIdentifiers(context.Background(), olderThanAnHour)
+	require.NoError(t, err)
+	require.Equal(t, []string{"i-old"}, ids)
+	require.Equal(t, 1, r.(interface{ UndatedCount() int }).UndatedCount())
+
+	// Without it, the instance with no LaunchTime is dated by when it was made.
+	r = driverBacked(t, fixtures, NewEC2Instances(), typ, TimeFromProperty("LaunchTime"))
+	ids, err = r.GetAndSetIdentifiers(context.Background(), olderThanAnHour)
+	require.NoError(t, err)
+	require.Equal(t, []string{"i-old", "i-unknown"}, ids)
+}
+
+// RefuseWhenSet reads each resource again as its delete starts and fails, without sending it to the
+// driver, one whose property still holds a value, with AWS's error code, as AWS refuses cloud-nuke's
+// own release of an Elastic IP still associated with an instance. What an earlier delete took off
+// since the list no longer counts.
+func TestRefuseWhenSetFailsWhatStillHoldsTheProperty(t *testing.T) {
+	const typ = "AWS::EC2::EIP"
+	held, free := "aws/"+typ+"/us-east-1/1.2.3.4|eipalloc-1", "aws/"+typ+"/us-east-1/5.6.7.8|eipalloc-2"
+	address := func(id string, props string) clouddriver.Resource {
+		return clouddriver.Resource{ID: id, Type: typ, Scope: "us-east-1", UID: id, Deletable: true, Tags: map[string]string{}, Properties: json.RawMessage(props)}
+	}
+	r := driverBacked(t, []clouddriver.Resource{
+		address(held, `{"AllocationId":"eipalloc-1","InstanceId":"i-1"}`),
+		address(free, `{"AllocationId":"eipalloc-2","InstanceId":""}`),
+	}, NewEIPAddresses(), typ, IdentifyByProperty("AllocationId"), RefuseWhenSet("InstanceId", "InvalidIPAddress.InUse"))
+	ids, err := r.GetAndSetIdentifiers(context.Background(), config.Config{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"eipalloc-1", "eipalloc-2"}, ids, "both are listed, as cloud-nuke's own code lists them")
+	results, err := r.Nuke(context.Background(), ids)
+	require.Error(t, err)
+	byID := map[string]error{}
+	for _, res := range results {
+		byID[res.Identifier] = res.Error
+	}
+	require.NoError(t, byID["eipalloc-2"])
+	require.ErrorContains(t, byID["eipalloc-1"], "InvalidIPAddress.InUse")
+	require.False(t, util.IsWarningError(byID["eipalloc-1"]), "AWS's refusal fails cloud-nuke's own release too")
+	require.Equal(t, [][]string{{free}}, clouddrivertest.DeleteCalls(t), "the associated address is never sent")
+
+	// Its instance terminated since, which took the association off, so a later delete releases it.
+	require.NoError(t, r.(*driverResource).Client.Close())
+	clouddrivertest.Use(t, "aws", []clouddriver.Resource{address(held, `{"AllocationId":"eipalloc-1"}`)})
+	r.Init(aws.Config{Region: "us-east-1"}, "")
+	results, err = r.Nuke(context.Background(), []string{"eipalloc-1"})
+	require.NoError(t, err)
+	require.NoError(t, results[0].Error)
+	require.Equal(t, []string{held}, clouddrivertest.Deleted(t))
+}
+
+// RefuseWhileHeld fails, without sending it to the driver, a resource that a resource of another type
+// in any scope still names, as AWS refuses cloud-nuke's own delete of a global database that still has
+// a member cluster in any region; when the driver cannot list them all, every one fails.
+func TestRefuseWhileHeldFailsWhatAResourceAnywhereStillHolds(t *testing.T) {
+	const global, cluster = "AWS::RDS::GlobalCluster", "AWS::RDS::DBCluster"
+	g := func(name string) clouddriver.Resource {
+		return clouddriver.Resource{ID: "aws/" + global + "/global/" + name, Type: global, Scope: "global", Deletable: true, Tags: map[string]string{},
+			Properties: json.RawMessage(`{"GlobalClusterIdentifier":"` + name + `"}`)}
+	}
+	member := clouddriver.Resource{ID: "aws/" + cluster + "/eu-west-1/db-1", Type: cluster, Scope: "eu-west-1", Deletable: true, Tags: map[string]string{},
+		Properties: json.RawMessage(`{"DBClusterIdentifier":"db-1","GlobalClusterIdentifier":"g-1"}`)}
+	refuse := RefuseWhileHeld("InvalidGlobalClusterStateFault", "GlobalClusterIdentifier", "GlobalClusterIdentifier", cluster)
+
+	r := driverBacked(t, []clouddriver.Resource{g("g-1"), g("g-2"), member}, NewDBGlobalClusters(), global, Global(), refuse)
+	ids := listAll(t, r)
+	require.Equal(t, []string{"g-1", "g-2"}, ids)
+	results, err := r.Nuke(context.Background(), ids)
+	require.Error(t, err)
+	require.ErrorContains(t, results[0].Error, "InvalidGlobalClusterStateFault")
+	require.ErrorContains(t, results[0].Error, "db-1 in eu-west-1")
+	require.NoError(t, results[1].Error)
+	require.Equal(t, []string{"aws/" + global + "/global/g-2"}, clouddrivertest.Deleted(t))
+
+	unread := member
+	unread.ID = "aws/" + cluster + "/us-west-2/db-2/unreadable"
+	r = driverBacked(t, []clouddriver.Resource{g("g-2"), unread}, NewDBGlobalClusters(), global, Global(), refuse)
+	results, err = r.Nuke(context.Background(), listAll(t, r))
+	require.Error(t, err)
+	require.ErrorContains(t, results[0].Error, "could not list "+cluster+" everywhere")
+	require.Empty(t, clouddrivertest.Deleted(t))
+}

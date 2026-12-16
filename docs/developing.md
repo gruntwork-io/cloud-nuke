@@ -34,13 +34,13 @@ TEST_ACMPCA_EXPENSIVE_ENABLE=1 go test -v ./...
 
 ## Running Types Through a Cloud Driver
 
-A cloud driver is a separate program that lists and deletes one cloud's resources. Its protocol is JSON-RPC over standard input and output. When `CLOUD_NUKE_DRIVER_AWS` names an AWS driver binary, the AWS types that [`aws/resource_registry.go`](../aws/resource_registry.go) registers with `moved`, which wraps each in `resources.DriverBacked`, list and delete through it. Only those types use the driver: it adds no type cloud-nuke lacks. Unset, every type runs cloud-nuke's own code. No driver is released yet, so this is for development only.
+A cloud driver is a separate program that lists and deletes one cloud's resources. Its protocol is JSON-RPC over standard input and output. When `CLOUD_NUKE_DRIVER_AWS` names an AWS driver binary, the AWS types that [`aws/resource_registry.go`](../aws/resource_registry.go) registers with `moved`, which wraps each in `resources.DriverBacked`, list and delete through it. Only those types use the driver. Unset, every type runs cloud-nuke's own code. No driver is released yet, so this is for development only.
 
 ```bash
 CLOUD_NUKE_DRIVER_AWS=/path/to/cloud-driver-aws go run main.go inspect-aws --region us-east-1 --resource-type rds-parameter-group
 ```
 
-A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently. [Adding or Moving a Type](#adding-or-moving-a-type) lists every option. A type whose own code filters on tags keeps that code when the driver reports no tags for its driver type, as the driver does for EventBridge schedules and Macie sessions, since through the driver no tag, `cloud-nuke-excluded` among them, could keep one of its resources; a debug line says so. `tagsOf` in the registry names the types whose code filters on no tags of their own, which move all the same.
+A driver-backed type keeps its name, its config section and the identifiers its report shows, and the config's filters run on the name, creation time and tags the driver reports. A type moves to the driver only when the driver lists and deletes it as cloud-nuke's own code does, and its options cover where the two name or skip resources differently. [Adding or Moving a Type](#adding-or-moving-a-type) lists every option. A registered type still keeps cloud-nuke's own code in a run whose driver does not report its driver type, or a type its `AlsoList` names, as one it both lists and deletes, since some of its resources could then not be found or deleted. It keeps it too when its own code filters on tags and the driver reports no tags for its driver type, since through the driver no tag, `cloud-nuke-excluded` among them, could keep one of its resources. A debug line says which. Both checks cover a type registered with `nativeWhen` too. `tagsOf` in the registry names the types whose code filters on no tags of their own, which move all the same.
 
 A command starts the driver with only what it needs: reading, and updating to stamp a first-seen tag, for `inspect-aws`, `inspect-gcp` and a run with `--dry-run`, which may only read under `--exclude-first-seen`; and deleting and turning off protections too only for a run that deletes. The command stops the driver before it exits.
 
@@ -77,6 +77,13 @@ A delete the driver says something still depends on warns, a throttled one pause
 - AWS Config rules, transit gateways, MSK clusters and Amazon MQ brokers are listed whatever their state, which the driver does not report for them, where cloud-nuke's own code leaves out a rule that is not `ACTIVE`, a gateway being deleted or deleted, a cluster being created, being deleted or in maintenance, and a broker being created or deleted or whose creation failed.
 - A route table associated with an internet or virtual private gateway fails its delete, and so does its VPC's, since the driver cannot list such an association, where cloud-nuke's own code first removes it.
 - In the organization's delegated Security Hub administrator account, a hub's delete warns before it changes anything, where cloud-nuke's own code first tries to remove the hub's member accounts and AWS then refuses to disable Security Hub.
+- An organization trail, and an AWS Control Tower trail, whose name starts with `aws-controltower-`, are left out, where cloud-nuke's own code lists them and tries their delete, which AWS allows for an organization trail only in the organization's management account or its CloudTrail delegated administrator.
+- The default DB subnet group, and an Auto Scaling group whose `DeletionProtection` is `prevent-force-deletion`, are left out, where cloud-nuke's own code lists them and AWS refuses their delete.
+- `ipam-custom-allocation` applies the config's rules, such as a time filter, where cloud-nuke's own code lists every custom allocation whatever the config says.
+- An IPAM pool with provisioned CIDRs is deleted, where cloud-nuke's own code's delete fails until they are deprovisioned.
+- A VPC's delete warns of each rejected, failed or expired peering connection with it, which AWS keeps for a while and lets no one delete, where cloud-nuke's own code passes over them.
+- An OpenSearch domain still being created is listed, since the driver reports no state for a domain, where cloud-nuke's own code lists only domains whose creation has finished.
+- An Elastic IP associated with a network interface that no instance holds is disassociated and released, since the driver reports no such association, where AWS refuses cloud-nuke's own release while it is associated.
 
 `CLOUD_NUKE_DRIVER_GCP` does the same for the GCP types registered with `resources.DriverBacked` in [`gcp/resource_registry.go`](../gcp/resource_registry.go). Unless a [GCP option](#adding-or-moving-a-type) says otherwise, such a type reports each resource by its relative name, such as `projects/p/locations/us-central1/services/api`, the config's filters match the short name, creation time and labels the driver reports, and `--region` keeps a resource in a zone of a region it names, and one in a region or a multi-region, such as `us`, only when it names that location. A resource the driver says cannot be deleted is left out. Some results differ from cloud-nuke's own code:
 
@@ -91,7 +98,7 @@ A delete the driver says something still depends on warns, a throttled one pause
 Find the case that fits the type:
 
 1. The driver lists and deletes it as cloud-nuke's own code does, given the options in the table below. Register a cloud-nuke resource with `moved(resource, driverType, options...)` in [`aws/resource_registry.go`](../aws/resource_registry.go). If its code filters on no tags of its own, add its driver type to `tagsOf` there. To move a type cloud-nuke already has, that line is the only change. A type new to cloud-nuke also needs its file in `aws/resources/`, which gives its name, batch size, config section, and the list and delete that run without a driver, and a field in `config.Config` in `config/config.go`, added to `allResourceTypes` too. Its place in the registry sets when it is deleted. When no option covers a rule, add one to `aws/resources/driver_backed.go`, with a test against the stand-in driver in `driver_backed_test.go`.
-2. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry. When only some runs need cloud-nuke's own code, `resources.NativeWhen(resource, use, driverType, options...)` runs it when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only`.
+2. The driver cannot list the type yet, or its delete needs steps the driver lacks. Keep a plain `resources.NewXxx()` entry. When only some runs need cloud-nuke's own code, register it with `nativeWhen(resource, use, driverType, options...)`, which wraps it in `resources.NativeWhen` and runs cloud-nuke's own code when `use` returns true for the run's config, and the driver otherwise, as `security-group` does for `default_only` and `acm` for a time filter.
 
 The options:
 
@@ -102,6 +109,7 @@ The options:
 | `DefaultsByVPC(flag)` | When `flag` finds `default_only` set, keeps only resources that reference a default VPC. | `nat-gateway` |
 | `DefaultsByVPCProperty(flag, path)` | Does what `DefaultsByVPC` does, but reads the VPC from the property at `path`, for a type whose VPC the driver does not count as a reference. | `network-interface` |
 | `TimeFromProperty(path)` | Dates a resource by the time at `path`, or by its creation time when it has none there. | `secrets-manager` |
+| `IgnoreCreationTime()` | Has `TimeFromProperty` date a resource only by its property, so one with no time there has no age. | `ec2` |
 | `IdentifyByProperty(paths...)` | Reports a resource by these properties joined by `:`. The delete still uses the driver's ID. | `ec2-keypairs` |
 | `NoName()` | Has `names_regex` match an empty name. | `ebs-snapshot` |
 | `JoinedIdentity(sep, paths...)` | Reports a resource by these properties joined by `sep`, and has `names_regex` match the same. | `event-bridge-rule` |
@@ -113,6 +121,7 @@ The options:
 | `SkipWhenReferencedBy(type)` | Leaves out a resource that a resource of `type` in the same region references. | `network-firewall-policy` |
 | `FirstSeenAge()` | Dates a resource the driver reports no creation time for by its `cloud-nuke-first-seen` tag, which the first run that sees it stamps through the driver. | `sns-topic` |
 | `FirstSeenAgeFromNextRun()` | Dates as `FirstSeenAge` does, and leaves a resource out of the run that stamps it. | `ecs-cluster` |
+| `FirstSeenAgeFromNextRunWhenTimed()` | Dates as `FirstSeenAge` does, and, when the config sets a time filter, leaves a resource out of the run that stamps it. | `opensearch-domain` |
 | `FirstSeenAgeOnly()` | Dates as `FirstSeenAge` does, even a resource the driver reports a creation time for. | `ec2-endpoint` |
 | `NameFromProperty(path)` | Has `names_regex` match the property at `path`. | `sqs` |
 | `NameFromPropertyWithout(path, prefix)` | Has `names_regex` match the property at `path` without `prefix`. | `oidc-provider` |
@@ -128,7 +137,9 @@ The options:
 | `AlsoDeleteMatching(type, theirs, ours, spare...)` | First deletes, through the driver, each resource of `type` in the region whose property at `theirs` holds a value one being deleted holds at `ours`, unless a `spare` function finds it. Either path may pass through lists. A failure there is logged and the delete goes on, and a delete that then fails names it. | `ebs-snapshot` |
 | `ThenDelete(type, theirs, ours)` | After the delete, deletes through the driver each resource of `type` in the region whose property at `theirs` holds a value a deleted resource held at `ours`, unless a resource of this type still holds it, or the driver could not read one. A failure there is logged. | `ami` |
 | `AlsoUnset(property, ours, types...)` | First removes the top-level `property` from each resource of `types` in the region that holds there a value one being deleted holds at `ours`. A failure there is logged and the delete goes on, and a delete that then fails names it. | `iam-policy` |
-| `AlsoDeleteAllOf(type)` | First deletes, through the driver, every resource of `type` in the region, for a type whose resources do not reference the one being deleted. A failure there is logged and the delete goes on, and a delete that then fails names it. | `macie-member` |
+| `AlsoDeleteAllOf(type)` | First deletes, through the driver, every resource of `type` in the region, for a type whose resources do not reference the one being deleted. A failure there is logged and the delete goes on, and a delete that then fails names it. | `sagemaker-studio` |
+| `RefuseWhenSet(path, code)` | Fails the delete of a resource whose property at `path` still holds a value when the delete starts and reads it again, with AWS's error `code`, without sending it to the driver. | `eip` |
+| `RefuseWhileHeld(code, theirs, ours, types...)` | Fails the delete of a resource while a resource of `types`, in any region, holds at `theirs` the value it holds at `ours`, with AWS's error `code`, without sending it to the driver. When the driver cannot list them all, every delete fails. | `rds-global-cluster` |
 | `LiftProtections()` | Has the delete first turn off the protections the driver can lift. | `dynamodb` |
 | `Global()` | Lists the type once, in the global scope, rather than in each region. | `route53-cidr-collection` |
 | `IdentifyByName()` | Reports a resource by its name. The delete still uses the driver's ID. | `cloudformation-stack` |

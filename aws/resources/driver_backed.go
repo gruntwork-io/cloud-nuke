@@ -17,6 +17,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	"github.com/gruntwork-io/cloud-nuke/clouddriver"
 	"github.com/gruntwork-io/cloud-nuke/config"
 	"github.com/gruntwork-io/cloud-nuke/logging"
@@ -84,6 +85,12 @@ type driverOptions struct {
 	keep []func(clouddriver.Resource) bool
 	// namesFrom, when set, names a resource by the resources of another type that name it.
 	namesFrom *namesFrom
+	// laterSightTimed leaves out a resource the run stamps first when the config sets a time filter.
+	laterSightTimed bool
+	// noCreated dates a resource by timeProp alone, never by the creation time the driver reports.
+	noCreated bool
+	// refuse holds the rules by which a delete fails a resource without sending it to the driver.
+	refuse []refusal
 }
 
 // namesFrom is what NamesFromReferencing names a resource by.
@@ -95,7 +102,8 @@ type namesFrom struct {
 // includeProperties reports whether a list must ask for each resource's properties, which an option reads.
 func (o driverOptions) includeProperties() bool {
 	return o.nameProp != "" || len(o.keep) > 0 || len(o.identProps) > 0 || o.firstSeen || o.timeProp != "" || o.defaultProp != "" || o.vpcProp != "" ||
-		len(o.before) > 0 || len(o.after) > 0 || len(o.unset) > 0 || o.tagsFrom != nil || o.cascade != nil
+		len(o.before) > 0 || len(o.after) > 0 || len(o.unset) > 0 || o.tagsFrom != nil || o.cascade != nil ||
+		slices.ContainsFunc(o.refuse, func(r refusal) bool { return r.ours != "" })
 }
 
 // AlsoList lists each of driverTypes too, as resources of the same cloud-nuke type, as cloud-nuke's
@@ -855,6 +863,9 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 					ident = o.joined(one)
 				}
 				at := one.CreatedAt
+				if o.noCreated {
+					at = nil
+				}
 				if o.timeProp != "" {
 					if t := propertyTime(one, o.timeProp); t != nil {
 						at = t
@@ -877,7 +888,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 						logging.Warnf("Skipping %s: %v", ident, err)
 						continue
 					}
-					if stamped && o.laterSight {
+					if stamped && (o.laterSight || o.laterSightTimed && cfg.HasTimeFilter()) {
 						logging.Debugf("Skipping %s: first seen this run", ident)
 						continue
 					}
@@ -897,7 +908,7 @@ func DriverBacked(r AwsResource, driverType string, opts ...DriverBackedOption) 
 			}
 			return keep, nil
 		},
-		Nuker: o.nuker(st, driverType),
+		Nuker: o.refusing(st, o.nuker(st, driverType)),
 	}}}
 }
 
@@ -1740,4 +1751,193 @@ func (o driverOptions) named(ctx context.Context, d *clouddriver.Client, region 
 		}
 	}
 	return out, nil
+}
+
+// FirstSeenAgeFromNextRunWhenTimed ages a resource as FirstSeenAge does, but, when the config sets a
+// time filter, leaves out of the run one it first sees there, since its age is then this run's
+// clock, as cloud-nuke's own code leaves out a new OpenSearch domain. Without a time filter, it is
+// judged as FirstSeenAge judges it.
+func FirstSeenAgeFromNextRunWhenTimed() DriverBackedOption {
+	return func(o *driverOptions) { o.firstSeen, o.laterSightTimed = true, true }
+}
+
+// IgnoreCreationTime dates a resource by TimeFromProperty's property alone, and leaves one with no
+// time there undated, as cloud-nuke's own code dates an EC2 instance by its LaunchTime and never by
+// when it was made, which may be earlier: a time filter then leaves it out rather than judge it by a
+// time cloud-nuke's own code never reads.
+func IgnoreCreationTime() DriverBackedOption { return func(o *driverOptions) { o.noCreated = true } }
+
+// ListedDriverTypes are the driver types a type registered with driverType and opts lists and
+// deletes as its own: driverType, then each type AlsoList names.
+func ListedDriverTypes(driverType string, opts ...DriverBackedOption) []string {
+	var o driverOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return append([]string{driverType}, o.alsoList...)
+}
+
+// refusal is a rule by which a delete fails a resource, with code as AWS's error code, without
+// sending it to the driver: when its property at set holds anything as the delete reads it again, or,
+// when heldBy names types, when a resource of one of them in any scope holds at theirs a value it
+// holds at ours.
+type refusal struct {
+	code, set    string
+	heldBy       []string
+	theirs, ours string
+}
+
+// RefuseWhenSet has a delete read each resource it was given again and fail, without sending it to
+// the driver, each whose property at path still holds anything, with code as AWS's error code, as AWS
+// refuses cloud-nuke's own release of an Elastic IP still associated with an instance, which the
+// driver's delete would first disassociate. It is read when the delete starts, so what an earlier
+// type in the run took off, as an instance it terminated, no longer counts. One the driver cannot
+// read again fails too, and one it no longer finds goes to the driver, which answers that it is gone.
+func RefuseWhenSet(path, code string) DriverBackedOption {
+	return func(o *driverOptions) { o.refuse = append(o.refuse, refusal{code: code, set: path}) }
+}
+
+// RefuseWhileHeld has a delete fail, without sending it to the driver, each resource whose property at
+// ours a resource of types, in any scope, holds at theirs when the delete starts, with code as AWS's
+// error code, as AWS refuses cloud-nuke's own delete of a global database that still has a member
+// cluster in any region, which the driver's delete would first detach. When the driver cannot list or
+// read every resource of types, every resource the delete was given fails, since any may be held.
+func RefuseWhileHeld(code, theirs, ours string, types ...string) DriverBackedOption {
+	return func(o *driverOptions) {
+		o.refuse = append(o.refuse, refusal{code: code, heldBy: types, theirs: theirs, ours: ours})
+	}
+}
+
+// refusing is nuke, which deletes only the resources no rule of o.refuse fails; it answers those
+// itself, with the rule's error.
+func (o driverOptions) refusing(st *driverState, nuke resource.NukerFunc[*clouddriver.Client]) resource.NukerFunc[*clouddriver.Client] {
+	if len(o.refuse) == 0 {
+		return nuke
+	}
+	return func(ctx context.Context, d *clouddriver.Client, scope resource.Scope, resourceType string, identifiers []*string) []resource.NukeResult {
+		listed := map[string]clouddriver.Resource{}
+		for _, ident := range identifiers {
+			if r := st.known.Listed(aws.ToString(ident)); r.ID != "" {
+				listed[aws.ToString(ident)] = r
+			}
+		}
+		refused := map[string]error{}
+		for _, rule := range o.refuse {
+			for ident, err := range rule.refused(ctx, d, listed) {
+				if refused[ident] == nil {
+					refused[ident] = err
+				}
+			}
+		}
+		var results []resource.NukeResult
+		var send []*string
+		for _, ident := range identifiers {
+			if err := refused[aws.ToString(ident)]; err != nil {
+				logging.Debugf("Not deleting %s: %v", aws.ToString(ident), err)
+				results = append(results, resource.NukeResult{Identifier: aws.ToString(ident), Error: err})
+				continue
+			}
+			send = append(send, ident)
+		}
+		if len(send) > 0 {
+			results = append(results, nuke(ctx, d, scope, resourceType, send)...)
+		}
+		return results
+	}
+}
+
+// refused holds, by the identifier the run reports, why the rule fails each resource of listed it
+// fails.
+func (rule refusal) refused(ctx context.Context, d *clouddriver.Client, listed map[string]clouddriver.Resource) map[string]error {
+	if len(listed) == 0 {
+		return nil
+	}
+	if len(rule.heldBy) > 0 {
+		return rule.held(ctx, d, listed)
+	}
+	idents := map[string][]string{}
+	for ident, r := range listed {
+		idents[r.ID] = append(idents[r.ID], ident)
+	}
+	out := map[string]error{}
+	fail := func(id string, err error) {
+		for _, ident := range idents[id] {
+			out[ident] = err
+		}
+	}
+	found, unread, err := d.Get(ctx, slices.Sorted(maps.Keys(idents)), true)
+	if err != nil {
+		for id := range idents {
+			fail(id, fmt.Errorf("the cloud driver could not read it again to see whether its %s is set: %w", rule.set, err))
+		}
+		return out
+	}
+	for _, e := range unread {
+		if e.Error == nil || e.Error.Kind != "notFound" {
+			fail(e.ID, fmt.Errorf("the cloud driver could not read it again to see whether its %s is set: %w", rule.set, e.Error))
+		}
+	}
+	for _, r := range found {
+		switch v := r.Property(rule.set); {
+		case r.ReadError != nil:
+			fail(r.ID, fmt.Errorf("the cloud driver could not read it again to see whether its %s is set: %w", rule.set, r.ReadError))
+		case holds(v):
+			fail(r.ID, &smithy.GenericAPIError{Code: rule.code, Message: fmt.Sprintf("its %s is still %v", rule.set, v), Fault: smithy.FaultClient})
+		}
+	}
+	return out
+}
+
+// held fails each resource of listed whose property at rule.ours a resource of rule.heldBy, in any
+// scope, holds at rule.theirs, or every one when the driver cannot list or read them all.
+func (rule refusal) held(ctx context.Context, d *clouddriver.Client, listed map[string]clouddriver.Resource) map[string]error {
+	out := map[string]error{}
+	failAll := func(err error) map[string]error {
+		for ident := range listed {
+			out[ident] = err
+		}
+		return out
+	}
+	holders := map[string]string{}
+	for _, typ := range rule.heldBy {
+		found, unread, err := d.List(ctx, typ, "all", true)
+		if err = listErr(unread, err); err != nil {
+			return failAll(fmt.Errorf("the cloud driver could not list %s everywhere to see whether one still holds it: %w", typ, err))
+		}
+		for _, r := range found {
+			if r.ReadError != nil {
+				return failAll(fmt.Errorf("the cloud driver could not read %s %s to see whether it still holds it: %w", typ, r.NativeID, r.ReadError))
+			}
+			for _, v := range propertyValues(r, rule.theirs) {
+				if v != "" {
+					holders[v] = fmt.Sprintf("%s %s in %s", typ, cmp.Or(r.NativeID, r.ID), r.Scope)
+				}
+			}
+		}
+	}
+	for ident, r := range listed {
+		for _, v := range propertyValues(r, rule.ours) {
+			if holder, ok := holders[v]; ok && v != "" {
+				out[ident] = &smithy.GenericAPIError{Code: rule.code, Message: fmt.Sprintf("%s still holds it in its %s", holder, rule.theirs), Fault: smithy.FaultClient}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// holds says whether v, a property's value, holds anything: it is not missing, nor an empty string,
+// list or object.
+func holds(v any) bool {
+	switch v := v.(type) {
+	case nil:
+		return false
+	case string:
+		return v != ""
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return len(v) > 0
+	}
+	return true
 }
