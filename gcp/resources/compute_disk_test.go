@@ -236,6 +236,9 @@ func TestNukeComputeDiskDispatchesZonalAndRegionalDeletes(t *testing.T) {
 func TestIncompleteDiskListDetectsUnreachableScopesAndWarnings(t *testing.T) {
 	t.Parallel()
 
+	unfiltered := GcpConfig{ProjectID: "p"}
+	usCentral := GcpConfig{ProjectID: "p", Locations: []string{"us-central1"}}
+
 	benign := &compute.DiskAggregatedList{
 		Items: map[string]compute.DisksScopedList{
 			"zones/us-central1-a": {
@@ -246,14 +249,40 @@ func TestIncompleteDiskListDetectsUnreachableScopesAndWarnings(t *testing.T) {
 			},
 		},
 	}
-	require.NoError(t, incompleteDiskList(benign))
+	require.NoError(t, incompleteDiskList(benign, unfiltered))
 
 	unreachable := &compute.DiskAggregatedList{
 		Unreachables: []string{"zones/us-east1-b"},
 	}
-	err := incompleteDiskList(unreachable)
+	err := incompleteDiskList(unreachable, unfiltered)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "zones/us-east1-b")
+
+	// Unrelated unreachable scopes do not block a --region-scoped run.
+	require.NoError(t, incompleteDiskList(unreachable, usCentral))
+
+	// In-scope unreachable zones and regions are still rejected.
+	inScopeZone := &compute.DiskAggregatedList{
+		Unreachables: []string{"zones/us-central1-b"},
+	}
+	err = incompleteDiskList(inScopeZone, usCentral)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "zones/us-central1-b")
+
+	inScopeRegion := &compute.DiskAggregatedList{
+		Unreachables: []string{"regions/us-central1"},
+	}
+	err = incompleteDiskList(inScopeRegion, usCentral)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "regions/us-central1")
+
+	// Unparseable unreachable entries fail closed even under a location filter.
+	unparseable := &compute.DiskAggregatedList{
+		Unreachables: []string{"global"},
+	}
+	err = incompleteDiskList(unparseable, usCentral)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "global")
 
 	scopedWarn := &compute.DiskAggregatedList{
 		Items: map[string]compute.DisksScopedList{
@@ -265,17 +294,33 @@ func TestIncompleteDiskListDetectsUnreachableScopesAndWarnings(t *testing.T) {
 			},
 		},
 	}
-	err = incompleteDiskList(scopedWarn)
+	err = incompleteDiskList(scopedWarn, unfiltered)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "regions/europe-west4")
+	require.NoError(t, incompleteDiskList(scopedWarn, usCentral))
 
+	inScopeWarn := &compute.DiskAggregatedList{
+		Items: map[string]compute.DisksScopedList{
+			"zones/us-central1-a": {
+				Warning: &compute.DisksScopedListWarning{
+					Code:    "UNREACHABLE",
+					Message: "Scope is unreachable",
+				},
+			},
+		},
+	}
+	err = incompleteDiskList(inScopeWarn, usCentral)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "zones/us-central1-a")
+
+	// Project-wide page warnings have no scope and always fail.
 	pageWarn := &compute.DiskAggregatedList{
 		Warning: &compute.DiskAggregatedListWarning{
 			Code:    "PARTIAL_SUCCESS",
 			Message: "Partial results",
 		},
 	}
-	err = incompleteDiskList(pageWarn)
+	err = incompleteDiskList(pageWarn, usCentral)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "PARTIAL_SUCCESS")
 }

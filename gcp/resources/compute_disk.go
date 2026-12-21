@@ -71,7 +71,7 @@ func NewComputeDisks() GcpResource {
 				r.InitializationError = fmt.Errorf("failed to create Compute Engine client: %w", err)
 				return
 			}
-			r.Client = computeDisksClient{service: service}
+			r.Client = computeDisksClient{service: service, cfg: cfg}
 		}),
 		ConfigGetter: func(c config.Config) config.ResourceType {
 			return c.GcpComputeDisk
@@ -198,18 +198,45 @@ func parseDiskIdentifier(identifier string) (projectID, scopeType, location, nam
 	return parts[1], parts[2], parts[3], parts[5], nil
 }
 
+// scopeMatchesLocationFilter reports whether a Compute Engine AggregatedList
+// scope key ("zones/<zone>" or "regions/<region>") falls within the requested
+// location filter. Unparseable scope keys fail closed (return true) so unknown
+// unreachable entries are never silently dropped.
+func scopeMatchesLocationFilter(cfg GcpConfig, scope string) bool {
+	if !cfg.HasLocationFilter() {
+		return true
+	}
+	if strings.HasPrefix(scope, "zones/") {
+		return zoneMatchesLocationFilter(cfg, strings.TrimPrefix(scope, "zones/"))
+	}
+	if strings.HasPrefix(scope, "regions/") {
+		return cfg.MatchesLocationFilter(strings.TrimPrefix(scope, "regions/"))
+	}
+	return true
+}
+
 // incompleteDiskList rejects AggregatedList pages that report unreachable
-// scopes or incomplete-list warnings so a partial API failure never reads as
-// an empty project.
-func incompleteDiskList(page *compute.DiskAggregatedList) error {
+// scopes or incomplete-list warnings within the requested location filter so a
+// partial API failure never reads as an empty project, while unrelated scope
+// outages do not block a --region-scoped run.
+func incompleteDiskList(page *compute.DiskAggregatedList, cfg GcpConfig) error {
 	if page == nil {
 		return nil
 	}
 
 	if len(page.Unreachables) > 0 {
-		unreachable := append([]string(nil), page.Unreachables...)
-		sort.Strings(unreachable)
-		return fmt.Errorf("incomplete list of compute disks, unreachable scopes: %s", strings.Join(unreachable, ", "))
+		var unreachable []string
+		for _, scope := range page.Unreachables {
+			if scopeMatchesLocationFilter(cfg, scope) {
+				unreachable = append(unreachable, scope)
+			} else {
+				logging.Debugf("Ignoring unreachable compute disk scope %s outside location filter", scope)
+			}
+		}
+		if len(unreachable) > 0 {
+			sort.Strings(unreachable)
+			return fmt.Errorf("incomplete list of compute disks, unreachable scopes: %s", strings.Join(unreachable, ", "))
+		}
 	}
 
 	if page.Warning != nil && isIncompleteDiskWarning(page.Warning.Code) {
@@ -225,6 +252,10 @@ func incompleteDiskList(page *compute.DiskAggregatedList) error {
 	for _, scope := range scopes {
 		scoped := page.Items[scope]
 		if scoped.Warning != nil && isIncompleteDiskWarning(scoped.Warning.Code) {
+			if !scopeMatchesLocationFilter(cfg, scope) {
+				logging.Debugf("Ignoring compute disk warning %s for %s outside location filter", scoped.Warning.Code, scope)
+				continue
+			}
 			return fmt.Errorf("incomplete list of compute disks, %s for %s: %s", scoped.Warning.Code, scope, scoped.Warning.Message)
 		}
 	}
@@ -245,13 +276,14 @@ func isIncompleteDiskWarning(code string) bool {
 // and zonal or regional long-running deletion.
 type computeDisksClient struct {
 	service *compute.Service
+	cfg     GcpConfig
 }
 
 func (c computeDisksClient) ListDisks(ctx context.Context, projectID string) ([]ComputeDisk, error) {
 	var found []ComputeDisk
 
 	err := c.service.Disks.AggregatedList(projectID).Pages(ctx, func(page *compute.DiskAggregatedList) error {
-		if warnErr := incompleteDiskList(page); warnErr != nil {
+		if warnErr := incompleteDiskList(page, c.cfg); warnErr != nil {
 			return warnErr
 		}
 
