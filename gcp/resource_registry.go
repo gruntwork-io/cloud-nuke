@@ -17,7 +17,9 @@ func getRegisteredResources() []GcpResource {
 		resources.NewArtifactRegistryRepositories(),
 		resources.NewPubSubTopics(),
 		resources.NewCloudSQLInstances(),
+		// Delete Cloud Run services before jobs in case a service triggers a job.
 		resources.NewCloudRunServices(),
+		resources.NewCloudRunJobs(),
 	}
 }
 
