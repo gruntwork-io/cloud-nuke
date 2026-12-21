@@ -165,6 +165,7 @@ type Config struct {
 	ArtifactRegistry    ResourceType `yaml:"ArtifactRegistry"`
 	GcpPubSubTopic      ResourceType `yaml:"GcpPubSubTopic"`
 	ComputeInstance     ResourceType `yaml:"ComputeInstance"`
+	GcpComputeDisk      ResourceType `yaml:"GcpComputeDisk"`
 	GcpCloudSQLInstance ResourceType `yaml:"GcpCloudSQLInstance"`
 	GcpCloudRunService  ResourceType `yaml:"GcpCloudRunService"`
 	GcpCloudRunJob      ResourceType `yaml:"GcpCloudRunJob"`
@@ -315,6 +316,7 @@ func (c *Config) allResourceTypes() []*ResourceType {
 		&c.ArtifactRegistry,
 		&c.GcpPubSubTopic,
 		&c.ComputeInstance,
+		&c.GcpComputeDisk,
 		&c.GcpCloudSQLInstance,
 		&c.GcpCloudRunService,
 		&c.GcpCloudRunJob,
