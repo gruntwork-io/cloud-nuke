@@ -12,6 +12,7 @@ func getRegisteredResources() []GcpResource {
 		// A virtual machine holds the disks and the network interfaces a later
 		// resource type deletes, so it goes first.
 		resources.NewComputeInstances(),
+		resources.NewComputeDisks(),
 		resources.NewGCSBuckets(),
 		resources.NewCloudFunctions(),
 		resources.NewArtifactRegistryRepositories(),

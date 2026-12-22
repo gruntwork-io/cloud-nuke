@@ -311,6 +311,7 @@ cloud-nuke supports inspecting and deleting the following GCP resources. The **C
 | `cloud-run-job` | Cloud Run Job |
 | `cloud-run-service` | Cloud Run Service |
 | `cloud-sql-instance` | Cloud SQL Instance |
+| `compute-disk` | Compute Engine Persistent Disk |
 | `compute-instance` | Compute Engine virtual machine |
 | `gcs-bucket` | Google Cloud Storage Bucket |
 | `gcp-pubsub-topic` | Pub/Sub Topic |
@@ -324,11 +325,14 @@ cloud-nuke supports inspecting and deleting the following GCP resources. The **C
 | cloud-run-job | GcpCloudRunJob | ✓ | ✓ | ✓ |
 | cloud-run-service | GcpCloudRunService | ✓ | ✓ | ✓ |
 | cloud-sql-instance | GcpCloudSQLInstance | ✓ | ✓ | ✓ |
+| compute-disk | GcpComputeDisk | ✓ | ✓ | ✓ |
 | compute-instance | ComputeInstance | ✓ | ✓ | ✓ |
 | gcs-bucket | GCSBucket | ✓ | ✓ | ✓ |
 | gcp-pubsub-topic | GcpPubSubTopic | ✓ | ✓ | ✓ |
 
 A Compute Engine instance lives in a zone, so `--region us-central1` deletes the instances in every zone of that region and `--region us-central1-a` deletes the instances in that zone alone. An instance carrying deletion protection is left alone, since Compute Engine refuses that delete, and the run says how many. A `--config` rule reads an instance's labels as its tags.
+
+A Compute Engine persistent disk lives in either a zone or a region, so `--region us-central1` matches regional disks in `us-central1` and zonal disks in every zone of that region, while `--region us-central1-a` matches only disks in that zone. Disks currently attached to an instance are left alone with a summary warning, since Compute Engine refuses to delete in-use disks; boot disks with auto-delete enabled are removed with their instance. A `--config` rule reads a disk's short name and its labels as tags. Instances are deleted before persistent disks.
 
 The Cloud Run API refuses a wildcard location, so a run asks each region in turn and `--region` decides which regions it asks at all rather than which answers it keeps. A region that refuses the call costs that region alone, and the run says which ones it could not read; a run where every region refuses reports a listing error for this type rather than reporting an empty project. A `--config` rule reads a service or job's short name, the one the console shows, and its labels as tags. Services are deleted before jobs.
 

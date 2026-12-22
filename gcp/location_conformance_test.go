@@ -25,9 +25,10 @@ func TestEveryResourceDeclaresALocationScope(t *testing.T) {
 		"gcs-bucket":         resources.LocationAppliedByLister,
 		"cloud-sql-instance": resources.LocationAppliedByLister,
 
-		// An instance lives in a zone, which is not what --region names, so
-		// its lister matches a zone against the region it is in.
+		// An instance lives in a zone, and a persistent disk lives in either a
+		// zone or a region, so both listers match against --region directly.
 		"compute-instance": resources.LocationAppliedByLister,
+		"compute-disk":     resources.LocationAppliedByLister,
 
 		// Cloud Run services and jobs are listed one region at a time, so
 		// their listers read the filter to decide which regions to ask at all.
