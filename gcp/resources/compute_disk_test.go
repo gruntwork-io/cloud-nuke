@@ -276,13 +276,37 @@ func TestIncompleteDiskListDetectsUnreachableScopesAndWarnings(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "regions/us-central1")
 
-	// Unparseable unreachable entries fail closed even under a location filter.
-	unparseable := &compute.DiskAggregatedList{
-		Unreachables: []string{"global"},
+	// Malformed or unknown scope keys fail closed in both unreachable lists
+	// and scoped warnings even under a location filter.
+	for _, malformed := range []string{
+		"global",
+		"zones/",
+		"regions/",
+		"zones/us-east1-c/extra",
+		"regions/europe-west4/extra",
+		"zones/ ",
+	} {
+		unparseable := &compute.DiskAggregatedList{
+			Unreachables: []string{malformed},
+		}
+		err = incompleteDiskList(unparseable, usCentral)
+		require.Error(t, err, "unreachable scope %q", malformed)
+		assert.Contains(t, err.Error(), malformed)
+
+		malformedWarn := &compute.DiskAggregatedList{
+			Items: map[string]compute.DisksScopedList{
+				malformed: {
+					Warning: &compute.DisksScopedListWarning{
+						Code:    "UNREACHABLE",
+						Message: "Scope is unreachable",
+					},
+				},
+			},
+		}
+		err = incompleteDiskList(malformedWarn, usCentral)
+		require.Error(t, err, "scoped warning %q", malformed)
+		assert.Contains(t, err.Error(), malformed)
 	}
-	err = incompleteDiskList(unparseable, usCentral)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "global")
 
 	scopedWarn := &compute.DiskAggregatedList{
 		Items: map[string]compute.DisksScopedList{

@@ -198,21 +198,36 @@ func parseDiskIdentifier(identifier string) (projectID, scopeType, location, nam
 	return parts[1], parts[2], parts[3], parts[5], nil
 }
 
+// parseDiskScope parses a Compute Engine AggregatedList scope key of the form
+// "zones/<zone>" or "regions/<region>", requiring a single non-empty location
+// segment.
+func parseDiskScope(scope string) (scopeType, location string, ok bool) {
+	scopeType, location, found := strings.Cut(scope, "/")
+	if !found || (scopeType != "zones" && scopeType != "regions") {
+		return "", "", false
+	}
+	if location == "" || strings.ContainsAny(location, "/ \t\r\n") {
+		return "", "", false
+	}
+	return scopeType, location, true
+}
+
 // scopeMatchesLocationFilter reports whether a Compute Engine AggregatedList
 // scope key ("zones/<zone>" or "regions/<region>") falls within the requested
-// location filter. Unparseable scope keys fail closed (return true) so unknown
-// unreachable entries are never silently dropped.
+// location filter. Malformed or unknown scope keys fail closed (return true)
+// so unreachable entries and scoped warnings are never silently dropped.
 func scopeMatchesLocationFilter(cfg GcpConfig, scope string) bool {
 	if !cfg.HasLocationFilter() {
 		return true
 	}
-	if strings.HasPrefix(scope, "zones/") {
-		return zoneMatchesLocationFilter(cfg, strings.TrimPrefix(scope, "zones/"))
+	scopeType, location, ok := parseDiskScope(scope)
+	if !ok {
+		return true
 	}
-	if strings.HasPrefix(scope, "regions/") {
-		return cfg.MatchesLocationFilter(strings.TrimPrefix(scope, "regions/"))
+	if scopeType == "zones" {
+		return zoneMatchesLocationFilter(cfg, location)
 	}
-	return true
+	return cfg.MatchesLocationFilter(location)
 }
 
 // incompleteDiskList rejects AggregatedList pages that report unreachable
