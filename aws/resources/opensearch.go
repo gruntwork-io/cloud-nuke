@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -203,12 +204,16 @@ func waitForOpenSearchDomainsDeleted(ctx context.Context, client OpenSearchDomai
 		// Wait a maximum of 20 minutes: 20 seconds in between, up to 60 times
 		20*time.Second, 20*time.Minute,
 		func(ctx context.Context) (bool, error) {
-			resp, err := client.DescribeDomains(ctx, &opensearch.DescribeDomainsInput{DomainNames: names})
-			if err != nil {
-				return false, err
+			remaining := 0
+			for batch := range slices.Chunk(names, maxDescribeDomainsPerRequest) {
+				resp, err := client.DescribeDomains(ctx, &opensearch.DescribeDomainsInput{DomainNames: batch})
+				if err != nil {
+					return false, err
+				}
+				remaining += len(resp.DomainStatusList)
 			}
-			if len(resp.DomainStatusList) > 0 {
-				logging.Infof("Waiting for %d OpenSearch Domains to be deleted", len(resp.DomainStatusList))
+			if remaining > 0 {
+				logging.Infof("Waiting for %d OpenSearch Domains to be deleted", remaining)
 				return false, nil
 			}
 			return true, nil
