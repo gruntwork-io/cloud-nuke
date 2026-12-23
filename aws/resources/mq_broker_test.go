@@ -128,8 +128,8 @@ func TestListMQBrokers_SkipsOnTagListError(t *testing.T) {
 	mock := &mockMQBrokerClient{
 		ListBrokersOutput: mq.ListBrokersOutput{
 			BrokerSummaries: []types.BrokerSummary{
-				{BrokerId: aws.String("b-1111"), BrokerName: aws.String("broker-ok"), BrokerArn: aws.String("arn-ok"), BrokerState: types.BrokerStateRunning, Created: aws.Time(now)},
 				{BrokerId: aws.String("b-2222"), BrokerName: aws.String("broker-tag-error"), BrokerArn: aws.String("arn-tag-error"), BrokerState: types.BrokerStateRunning, Created: aws.Time(now)},
+				{BrokerId: aws.String("b-1111"), BrokerName: aws.String("broker-ok"), BrokerArn: aws.String("arn-ok"), BrokerState: types.BrokerStateRunning, Created: aws.Time(now)},
 			},
 		},
 		ListTagsErr: map[string]error{"arn-tag-error": errors.New("ForbiddenException")},

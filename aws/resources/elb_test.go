@@ -118,8 +118,8 @@ func TestElb_GetAll_SkipsOnTagListError(t *testing.T) {
 	mock := mockedLoadBalancers{
 		DescribeLoadBalancersOutput: elasticloadbalancing.DescribeLoadBalancersOutput{
 			LoadBalancerDescriptions: []types.LoadBalancerDescription{
-				{LoadBalancerName: aws.String("lb-ok"), CreatedTime: aws.Time(now)},
 				{LoadBalancerName: aws.String("lb-tag-error"), CreatedTime: aws.Time(now)},
+				{LoadBalancerName: aws.String("lb-ok"), CreatedTime: aws.Time(now)},
 			},
 		},
 		DescribeTagsErr: map[string]error{"lb-tag-error": errors.New("AccessDenied")},
