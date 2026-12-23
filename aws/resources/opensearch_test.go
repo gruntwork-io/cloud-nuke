@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"testing"
@@ -161,6 +162,52 @@ func TestOpenSearch_WaitForDeleted(t *testing.T) {
 
 	err := waitForOpenSearchDomainsDeleted(context.Background(), mockClient, []string{"test-domain"})
 	require.NoError(t, err)
+}
+
+// describeLimitOpenSearch refuses more names than AWS accepts in one DescribeDomains call.
+type describeLimitOpenSearch struct {
+	mockedOpenSearch
+	stillDeleting string
+	described     []string
+}
+
+func (m *describeLimitOpenSearch) DescribeDomains(ctx context.Context, params *opensearch.DescribeDomainsInput, optFns ...func(*opensearch.Options)) (*opensearch.DescribeDomainsOutput, error) {
+	if len(params.DomainNames) > maxDescribeDomainsPerRequest {
+		return nil, errors.New("Please provide a maximum of 5 domain names to describe.")
+	}
+	m.described = append(m.described, params.DomainNames...)
+
+	output := &opensearch.DescribeDomainsOutput{}
+	for _, name := range params.DomainNames {
+		if name == m.stillDeleting {
+			output.DomainStatusList = append(output.DomainStatusList, types.DomainStatus{DomainName: aws.String(name)})
+		}
+	}
+	return output, nil
+}
+
+func TestOpenSearch_NukeFullBatch(t *testing.T) {
+	t.Parallel()
+
+	var names []string
+	for i := range NewOpenSearchDomains().MaxBatchSize() {
+		names = append(names, fmt.Sprintf("domain-%d", i))
+	}
+	nuke := resource.ConcurrentDeleteThenWaitAll(deleteOpenSearchDomain, waitForOpenSearchDomainsDeleted)
+
+	mockClient := &describeLimitOpenSearch{}
+	results := nuke(context.Background(), mockClient, resource.Scope{Region: "us-east-1"}, "opensearch-domain", aws.StringSlice(names))
+	require.Len(t, results, len(names))
+	for _, result := range results {
+		require.NoError(t, result.Error, result.Identifier)
+	}
+	require.ElementsMatch(t, names, mockClient.described)
+
+	// A domain of the last request keeps the wait going until the context ends.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := waitForOpenSearchDomainsDeleted(ctx, &describeLimitOpenSearch{stillDeleting: names[len(names)-1]}, names)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestOpenSearch_GetAll_TagFetchErrorContinues(t *testing.T) {
