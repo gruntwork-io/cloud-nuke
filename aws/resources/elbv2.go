@@ -58,8 +58,12 @@ func listLoadBalancersV2(ctx context.Context, client LoadBalancersV2API, scope r
 				ResourceArns: []string{aws.ToString(balancer.LoadBalancerArn)},
 			})
 			if err != nil {
-				logging.Debugf("[elbv2] Failed to get tags for %s: %s", aws.ToString(balancer.LoadBalancerName), err)
-			} else if len(tagsOutput.TagDescriptions) > 0 {
+				// Skip rather than risk nuking a load balancer whose tags we couldn't read (it
+				// may carry an exclude tag). Log at Warn so the skip is visible, not silent.
+				logging.Warnf("[elbv2] Skipping load balancer %s: failed to list tags: %s", aws.ToString(balancer.LoadBalancerName), err)
+				continue
+			}
+			if len(tagsOutput.TagDescriptions) > 0 {
 				for _, tag := range tagsOutput.TagDescriptions[0].Tags {
 					if tag.Key != nil && tag.Value != nil {
 						tagMap[*tag.Key] = *tag.Value

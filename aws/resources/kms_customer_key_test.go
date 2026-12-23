@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ type mockKmsClient struct {
 	ListKeysOutput            kms.ListKeysOutput
 	ListAliasesOutput         kms.ListAliasesOutput
 	ListResourceTagsOutput    kms.ListResourceTagsOutput
+	ListResourceTagsErr       map[string]error
 	DescribeKeyOutput         map[string]kms.DescribeKeyOutput
 	ScheduleKeyDeletionOutput kms.ScheduleKeyDeletionOutput
 }
@@ -35,6 +37,9 @@ func (m *mockKmsClient) DescribeKey(ctx context.Context, params *kms.DescribeKey
 }
 
 func (m *mockKmsClient) ListResourceTags(ctx context.Context, params *kms.ListResourceTagsInput, optFns ...func(*kms.Options)) (*kms.ListResourceTagsOutput, error) {
+	if err := m.ListResourceTagsErr[aws.ToString(params.KeyId)]; err != nil {
+		return nil, err
+	}
 	return &m.ListResourceTagsOutput, nil
 }
 
@@ -364,6 +369,46 @@ func TestListKmsCustomerKeys_SkipsPendingDeletion(t *testing.T) {
 	names, err := listKmsCustomerKeys(context.Background(), mock, config.ResourceType{}, false)
 	require.NoError(t, err)
 	require.Equal(t, []string{activeKey}, aws.ToStringSlice(names))
+}
+
+func TestListKmsCustomerKeys_SkipsOnTagListError(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	key1, key2 := "key1", "key2"
+
+	mock := &mockKmsClient{
+		ListKeysOutput: kms.ListKeysOutput{
+			Keys: []types.KeyListEntry{
+				{KeyId: aws.String(key1)},
+				{KeyId: aws.String(key2)},
+			},
+		},
+		ListAliasesOutput: kms.ListAliasesOutput{
+			Aliases: []types.AliasListEntry{
+				{AliasName: aws.String("alias/key1"), TargetKeyId: aws.String(key1)},
+				{AliasName: aws.String("alias/key2"), TargetKeyId: aws.String(key2)},
+			},
+		},
+		DescribeKeyOutput: map[string]kms.DescribeKeyOutput{
+			key1: {KeyMetadata: &types.KeyMetadata{
+				KeyId:        aws.String(key1),
+				KeyManager:   types.KeyManagerTypeCustomer,
+				CreationDate: aws.Time(now),
+			}},
+			key2: {KeyMetadata: &types.KeyMetadata{
+				KeyId:        aws.String(key2),
+				KeyManager:   types.KeyManagerTypeCustomer,
+				CreationDate: aws.Time(now),
+			}},
+		},
+		ListResourceTagsErr: map[string]error{key2: errors.New("AccessDeniedException")},
+	}
+
+	// A key whose tags cannot be read may carry an exclude tag, so it is not nuked.
+	names, err := listKmsCustomerKeys(context.Background(), mock, config.ResourceType{}, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{key1}, aws.ToStringSlice(names))
 }
 
 func TestDeleteKmsCustomerKey(t *testing.T) {

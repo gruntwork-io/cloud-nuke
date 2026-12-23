@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"testing"
@@ -21,6 +22,7 @@ type mockedElbV2 struct {
 	DescribeLoadBalancersOutput    elasticloadbalancingv2.DescribeLoadBalancersOutput
 	ErrDescribeLoadBalancersOutput error
 	DeleteLoadBalancerOutput       elasticloadbalancingv2.DeleteLoadBalancerOutput
+	DescribeTagsErr                map[string]error
 }
 
 func (m mockedElbV2) DescribeLoadBalancers(ctx context.Context, params *elasticloadbalancingv2.DescribeLoadBalancersInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.DescribeLoadBalancersOutput, error) {
@@ -32,6 +34,11 @@ func (m mockedElbV2) DeleteLoadBalancer(ctx context.Context, params *elasticload
 }
 
 func (m mockedElbV2) DescribeTags(ctx context.Context, params *elasticloadbalancingv2.DescribeTagsInput, optFns ...func(*elasticloadbalancingv2.Options)) (*elasticloadbalancingv2.DescribeTagsOutput, error) {
+	for _, id := range params.ResourceArns {
+		if err := m.DescribeTagsErr[id]; err != nil {
+			return nil, err
+		}
+	}
 	tagValue := "dev"
 	if len(params.ResourceArns) > 0 && params.ResourceArns[0] == "test-arn-2" {
 		tagValue = "prod"
@@ -109,6 +116,26 @@ func TestElbV2_GetAll(t *testing.T) {
 			require.Equal(t, tc.expected, aws.ToStringSlice(names))
 		})
 	}
+}
+
+func TestElbV2_GetAll_SkipsOnTagListError(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	mock := mockedElbV2{
+		DescribeLoadBalancersOutput: elasticloadbalancingv2.DescribeLoadBalancersOutput{
+			LoadBalancers: []types.LoadBalancer{
+				{LoadBalancerArn: aws.String("arn-ok"), LoadBalancerName: aws.String("lb-ok"), CreatedTime: aws.Time(now)},
+				{LoadBalancerArn: aws.String("arn-tag-error"), LoadBalancerName: aws.String("lb-tag-error"), CreatedTime: aws.Time(now)},
+			},
+		},
+		DescribeTagsErr: map[string]error{"arn-tag-error": errors.New("AccessDenied")},
+	}
+
+	// A load balancer whose tags cannot be read may carry an exclude tag, so it is not nuked.
+	arns, err := listLoadBalancersV2(context.Background(), mock, resource.Scope{}, config.ResourceType{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"arn-ok"}, aws.ToStringSlice(arns))
 }
 
 type errMockLoadBalancerNotFound struct{}
