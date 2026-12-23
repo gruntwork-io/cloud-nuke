@@ -211,9 +211,10 @@ func shouldIncludeKey(ctx context.Context, client KmsCustomerKeysAPI, keyId stri
 	// Check tag-based filtering
 	tags, err := getKmsKeyTags(ctx, client, keyId)
 	if err != nil {
-		logging.Debugf("Error getting tags for KMS key %s: %v", keyId, err)
-		// If we can't get tags, pass empty map so tag filters correctly exclude this resource
-		tags = map[string]string{}
+		// Skip rather than risk nuking a key whose tags we couldn't read (it may carry
+		// an exclude tag). Log at Warn so the skip is visible, not silent.
+		logging.Warnf("[kms-customer-key] Skipping key %s: failed to list tags: %s", keyId, err)
+		return false, nil
 	}
 	if !cfg.ShouldIncludeBasedOnTag(tags) {
 		return false, nil

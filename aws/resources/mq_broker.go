@@ -55,20 +55,20 @@ func listMQBrokers(ctx context.Context, client MQBrokerAPI, scope resource.Scope
 				continue
 			}
 
-			var tags map[string]string
 			tagsOutput, err := client.ListTags(ctx, &mq.ListTagsInput{
 				ResourceArn: broker.BrokerArn,
 			})
 			if err != nil {
-				logging.Debugf("Error listing tags for MQ broker %s: %v", aws.ToString(broker.BrokerName), err)
-			} else if tagsOutput != nil {
-				tags = tagsOutput.Tags
+				// Skip rather than risk nuking a broker whose tags we couldn't read (it may
+				// carry an exclude tag). Log at Warn so the skip is visible, not silent.
+				logging.Warnf("[mq-broker] Skipping broker %s: failed to list tags: %s", aws.ToString(broker.BrokerName), err)
+				continue
 			}
 
 			if cfg.ShouldInclude(config.ResourceValue{
 				Name: broker.BrokerName,
 				Time: broker.Created,
-				Tags: tags,
+				Tags: tagsOutput.Tags,
 			}) {
 				identifiers = append(identifiers, broker.BrokerId)
 			}

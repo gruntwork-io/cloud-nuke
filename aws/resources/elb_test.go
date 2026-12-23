@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 type mockedLoadBalancers struct {
 	DescribeLoadBalancersOutput elasticloadbalancing.DescribeLoadBalancersOutput
 	DeleteLoadBalancerOutput    elasticloadbalancing.DeleteLoadBalancerOutput
+	DescribeTagsErr             map[string]error
 }
 
 func (m mockedLoadBalancers) DescribeLoadBalancers(ctx context.Context, params *elasticloadbalancing.DescribeLoadBalancersInput, optFns ...func(*elasticloadbalancing.Options)) (*elasticloadbalancing.DescribeLoadBalancersOutput, error) {
@@ -28,6 +30,11 @@ func (m mockedLoadBalancers) DeleteLoadBalancer(ctx context.Context, params *ela
 }
 
 func (m mockedLoadBalancers) DescribeTags(ctx context.Context, params *elasticloadbalancing.DescribeTagsInput, optFns ...func(*elasticloadbalancing.Options)) (*elasticloadbalancing.DescribeTagsOutput, error) {
+	for _, id := range params.LoadBalancerNames {
+		if err := m.DescribeTagsErr[id]; err != nil {
+			return nil, err
+		}
+	}
 	tagValue := "dev"
 	if len(params.LoadBalancerNames) > 0 && params.LoadBalancerNames[0] == "test-name-2" {
 		tagValue = "prod"
@@ -102,6 +109,26 @@ func TestElb_GetAll(t *testing.T) {
 			require.Equal(t, tc.expected, aws.ToStringSlice(names))
 		})
 	}
+}
+
+func TestElb_GetAll_SkipsOnTagListError(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	mock := mockedLoadBalancers{
+		DescribeLoadBalancersOutput: elasticloadbalancing.DescribeLoadBalancersOutput{
+			LoadBalancerDescriptions: []types.LoadBalancerDescription{
+				{LoadBalancerName: aws.String("lb-tag-error"), CreatedTime: aws.Time(now)},
+				{LoadBalancerName: aws.String("lb-ok"), CreatedTime: aws.Time(now)},
+			},
+		},
+		DescribeTagsErr: map[string]error{"lb-tag-error": errors.New("AccessDenied")},
+	}
+
+	// A load balancer whose tags cannot be read may carry an exclude tag, so it is not nuked.
+	names, err := listLoadBalancers(context.Background(), mock, resource.Scope{}, config.ResourceType{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"lb-ok"}, aws.ToStringSlice(names))
 }
 
 func TestElb_NukeAll(t *testing.T) {

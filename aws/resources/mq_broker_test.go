@@ -2,6 +2,7 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 type mockMQBrokerClient struct {
 	ListBrokersOutput  mq.ListBrokersOutput
 	TagsByARN          map[string]map[string]string
+	ListTagsErr        map[string]error
 	DeleteBrokerOutput mq.DeleteBrokerOutput
 }
 
@@ -25,6 +27,9 @@ func (m *mockMQBrokerClient) ListBrokers(ctx context.Context, params *mq.ListBro
 }
 
 func (m *mockMQBrokerClient) ListTags(ctx context.Context, params *mq.ListTagsInput, optFns ...func(*mq.Options)) (*mq.ListTagsOutput, error) {
+	if err := m.ListTagsErr[aws.ToString(params.ResourceArn)]; err != nil {
+		return nil, err
+	}
 	if m.TagsByARN != nil {
 		if tags, ok := m.TagsByARN[aws.ToString(params.ResourceArn)]; ok {
 			return &mq.ListTagsOutput{Tags: tags}, nil
@@ -114,6 +119,26 @@ func TestListMQBrokers(t *testing.T) {
 			require.Equal(t, tc.expected, aws.ToStringSlice(ids))
 		})
 	}
+}
+
+func TestListMQBrokers_SkipsOnTagListError(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	mock := &mockMQBrokerClient{
+		ListBrokersOutput: mq.ListBrokersOutput{
+			BrokerSummaries: []types.BrokerSummary{
+				{BrokerId: aws.String("b-2222"), BrokerName: aws.String("broker-tag-error"), BrokerArn: aws.String("arn-tag-error"), BrokerState: types.BrokerStateRunning, Created: aws.Time(now)},
+				{BrokerId: aws.String("b-1111"), BrokerName: aws.String("broker-ok"), BrokerArn: aws.String("arn-ok"), BrokerState: types.BrokerStateRunning, Created: aws.Time(now)},
+			},
+		},
+		ListTagsErr: map[string]error{"arn-tag-error": errors.New("ForbiddenException")},
+	}
+
+	// A broker whose tags cannot be read may carry an exclude tag, so it is not nuked.
+	ids, err := listMQBrokers(context.Background(), mock, resource.Scope{Region: "us-east-1"}, config.ResourceType{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"b-1111"}, aws.ToStringSlice(ids))
 }
 
 func TestDeleteMQBroker(t *testing.T) {
